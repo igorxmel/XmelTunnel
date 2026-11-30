@@ -18,5 +18,7 @@
 
 ## Later
 
-- [ ] macOS and Linux
-- [ ] Android and iOS
+- [ ] Android
+- [ ] Linux
+- [ ] macOS
+- [ ] iOS (iPhone), after the other ports

@@ -229,6 +229,19 @@ def normalize(p: dict) -> dict:
     return out
 
 
+def watched_apps(profile: dict) -> list[dict]:
+    """Preset watchers first, then program names entered in the routing rules."""
+    from xmeltunnel.routing import parse_list
+
+    apps = list(profile["apps"])
+    names = {app["name"].casefold() for app in apps}
+    for exe in parse_list(profile["entries"])["procs"]:
+        if exe.casefold() not in names and not any(app_matches(app, "\\\\" + exe) for app in apps):
+            apps.append({"name": exe, "match": r"(?:^|[\\\\/])" + re.escape(exe) + "$"})
+            names.add(exe.casefold())
+    return apps
+
+
 def app_matches(app: dict, exe_path: str) -> bool:
     return bool(exe_path) and re.search(app["match"], exe_path, re.I) is not None
 

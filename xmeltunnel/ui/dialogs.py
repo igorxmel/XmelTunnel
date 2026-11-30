@@ -620,7 +620,7 @@ class ProfileDialog(FramelessDialog):
         adds = QHBoxLayout()
         adds.setSpacing(8)
         for text, fn in ((tr("+ Program…"), self.add_program), (tr("+ Folder…"), self.add_folder),
-                         (tr("+ Running…"), self.add_running), (tr("+ List…"), self.add_list)):
+                         (tr("+ Running…"), self.add_running), (tr("+ List…"), self.add_list), (tr("View list contents…"), self.view_lists)):
             b = QPushButton(text, objectName="small")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(fn)
@@ -709,6 +709,12 @@ class ProfileDialog(FramelessDialog):
         path = QFileDialog.getExistingDirectory(self, tr("Choose a folder: every program inside it"))
         if path:
             self._append(path.replace("/", "\\").rstrip("\\") + "\\")
+
+    def view_lists(self) -> None:
+        from xmeltunnel.ui.inspection import RuleListsDialog
+
+        ids = routing.parse_list(self.entries.toPlainText().splitlines())["lists"]
+        RuleListsDialog(self, ids).exec()
 
     def add_list(self) -> None:
         menu = QMenu(self)

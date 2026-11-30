@@ -42,6 +42,24 @@ REMOVE_EN = ("XmelTunnel will undo everything it changed on this PC:\n"
              "Your server is not touched. After that just delete XmelTunnel.exe.\n\nContinue?")
 
 RU = {
+    "View list contents…": "Содержимое списков…",
+    "Running · see Connections for route": "Запущено · маршрут в «Подключениях»",
+    "Network monitor": "Мониторинг сети",
+    "Hide details": "Скрыть подробности",
+    "Show details": "Показать подробности",
+    "Domains": "Домены",
+    "Subnets": "Подсети",
+    "Filter by domain or subnet": "Фильтр по домену или подсети",
+    "List not downloaded yet": "Список ещё не скачан",
+    "No lists in this profile": "В профиле нет готовых списков",
+    "Loading list…": "Загрузка списка…",
+    "Could not read the cached list": "Не удалось прочитать скачанный список",
+    "Showing {shown} of {total} matches": "Показано совпадений: {shown} из {total}",
+    "Last 5 minutes. Speed is observed TUN traffic. Stability uses HTTPS probes every 5 seconds.": "Последние 5 минут. Скорость по трафику TUN. Стабильность измеряется HTTPS-запросами каждые 5 секунд.",
+    "Waiting for TUN traffic data": "Ожидание данных о трафике TUN",
+    "TUN is off": "TUN отключён",
+    "{name}: median {delay}, unanswered {missed}/{total}": "{name}: медиана {delay}, без ответа {missed}/{total}",
+    "No response": "Нет ответа",
     # general
     "Overview": "Обзор",
     "ms": "мс",

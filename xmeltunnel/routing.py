@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 import urllib.request
 import zipfile
 
@@ -439,7 +440,7 @@ def build_config(cfg: dict, server_ip: str, phys: str, vpn: str | None, ready: d
               + (_rules(via_srv, "server", ready) if has_server else []) + _rules(via_vpn, "vpn", ready))
 
     # FakeIP for whatever may leave through the VPN or your server: apps get a placeholder address, and the
-    # outbound receives the site's NAME, not an IP we resolved here. Servers route by names (Quattro sends
+    # outbound receives the site's NAME, not an IP we resolved here. Servers route by names (some send
     # Google/Gemini through Cloudflare), so a bare IP made Gemini come from a datacenter address it refuses.
     # Throne and other sing-box clients behave the same way. Direct traffic resolves names normally.
     def by_name(parsed: dict, then: dict) -> list[dict]:
@@ -555,12 +556,46 @@ def log_file(data: str) -> str:
     return os.path.join(route_dir(data), "sing-box.log")
 
 
+LOG_MAX = 5 << 20  # sing-box.log is moved to sing-box.old.log past this size (it grew to tens of MB)
+
+
 def _write_state(data: str, **kw) -> None:
+    """Never raises: the app reads this file every few seconds, and on Windows a file that is open
+    cannot be replaced («Access is denied»). That once killed the helper and sing-box with it."""
     kw["at"] = time.time()
     path = state_path(data)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(kw, f)
-    os.replace(path + ".tmp", path)
+    for _ in range(40):
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(kw, f)
+            os.replace(path + ".tmp", path)
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def _rotate_log(log: str) -> None:
+    try:
+        if os.path.getsize(log) > LOG_MAX:
+            os.replace(log, log[:-4] + ".old.log")
+    except OSError:
+        pass
+
+
+def _single_helper() -> object | None:
+    """A named mutex: a second helper (a click while the first still starts) quits at once. Two helpers
+    killed each other's sing-box («post-start inbound: context canceled»)."""
+    try:
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        handle = k32.CreateMutexW(None, False, "Local\\XmelTunnelRoutingHelper")
+        if not handle or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            return None
+        return handle  # kept open until the helper exits
+    except Exception:  # noqa: BLE001 — not Windows: no second-helper guard
+        return True
 
 
 def read_state(data: str) -> dict:
@@ -639,27 +674,45 @@ def _hidden_console() -> None:
         pass
 
 
+def _copy_sing_box_log(stream, log: str) -> None:
+    with stream:
+        while chunk := stream.read1(64 * 1024):
+            _rotate_log(log)
+            try:
+                with open(log, "ab") as dst:
+                    dst.write(chunk)
+            except OSError:
+                # Keep draining stderr even if the log is temporarily unavailable.
+                pass
+
+
 def _start_sing_box(exe: str, conf: str, log: str):
-    return subprocess.Popen([exe, "run", "-c", conf, "--disable-color"], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=open(log, "a", encoding="utf-8"),
+    proc = subprocess.Popen([exe, "run", "-c", conf, "--disable-color"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    proc.log_reader = threading.Thread(target=_copy_sing_box_log, args=(proc.stderr, log), daemon=True)
+    proc.log_reader.start()
+    return proc
 
 
 def _stop_sing_box(proc) -> None:
     """Ask sing-box to stop (it then removes its adapter); kill only if it does not."""
     import signal
 
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
-    try:
-        os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
-        proc.wait(10)
-    except (OSError, subprocess.TimeoutExpired):
-        proc.kill()
+    if proc.poll() is None:
         try:
-            proc.wait(5)
-        except subprocess.TimeoutExpired:
-            pass
+            os.kill(proc.pid, signal.CTRL_BREAK_EVENT)
+            proc.wait(10)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+    if proc.poll() is not None:
+        proc.log_reader.join(timeout=1)
 
 
 # ---------- start without a UAC prompt (opt-in) ----------
@@ -797,6 +850,9 @@ def helper_main(argv: list[str]) -> int:
     else:
         i = argv.index("--route-helper")
         parent, data = int(argv[i + 1]), argv[i + 2]
+    mutex = _single_helper()
+    if mutex is None:
+        return 0  # another helper runs sing-box already; it picks up the config by itself
     _hidden_console()
     exe, conf, log = sing_box_path(data), config_file(data), log_file(data)
     started = psutil.Process().create_time()
@@ -831,6 +887,7 @@ def helper_main(argv: list[str]) -> int:
                         error = "sing-box keeps stopping (details in sing-box.log)"
                         break
                     _write_state(data, status="restarting", helper=os.getpid(), started=started)
+                    _stop_sing_box(proc)
                     _wait_adapter_gone()
                 elif proc is not None:
                     _write_state(data, status="restarting", helper=os.getpid(), started=started)
@@ -856,6 +913,7 @@ def helper_main(argv: list[str]) -> int:
                 except (OSError, ValueError):
                     error = "bad config"
                     break
+                _rotate_log(log)
                 with open(log, "a", encoding="utf-8") as lf:
                     lf.write(time.strftime("\n--- %Y-%m-%d %H:%M:%S start\n"))
                 proc = _start_sing_box(exe, run_conf, log)
@@ -874,6 +932,17 @@ def helper_main(argv: list[str]) -> int:
 
 # ---------- checks ----------
 
+def measure_latency(port: int) -> int:
+    """Round trip through a local proxy, including connection setup and TLS."""
+    proxy = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy}))
+    started = time.monotonic()
+    with opener.open("https://cp.cloudflare.com/generate_204", timeout=4) as response:
+        if response.status != 204:
+            raise OSError("latency probe did not return HTTP 204")
+    return round((time.monotonic() - started) * 1000)
+
+
 def check_path(name: str, timeout: int = 15) -> tuple[str, str]:
     """(ip, country) Cloudflare sees through one path of the running mode."""
     proxy = f"http://127.0.0.1:{CHECK_PORTS[name]}"
@@ -886,9 +955,11 @@ def check_path(name: str, timeout: int = 15) -> tuple[str, str]:
 
 def last_log_error(data: str) -> str:
     try:
-        with open(log_file(data), encoding="utf-8", errors="replace") as f:
-            # only a start failure (FATAL): «ERROR … i/o timeout» lines are ordinary sites not answering
-            lines = [ln.strip() for ln in f.readlines()[-60:] if "FATAL" in ln]
+        with open(log_file(data), "rb") as f:
+            f.seek(max(0, os.path.getsize(log_file(data)) - 16384))  # the end only: the log can be big
+            tail = f.read().decode("utf-8", "replace").splitlines()
+        # only a start failure (FATAL): «ERROR … i/o timeout» lines are ordinary sites not answering
+        lines = [ln.strip() for ln in tail[-60:] if "FATAL" in ln]
         return lines[-1][-200:] if lines else ""
     except OSError:
         return ""

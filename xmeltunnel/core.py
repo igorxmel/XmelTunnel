@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import threading
+from collections import deque
 import time
 import urllib.request
 
@@ -95,6 +96,7 @@ FALLBACK_CHECK = "https://www.cloudflare.com/cdn-cgi/trace"
 OLD_VPN_PATTERNS = (r"happ|xray|wireguard|wintun|clash|sing-?box|outline|amnezia|throne|vpn|tun",)
 NOT_VPN = re.compile(r"teredo|isatap|6to4|pseudo-interface|xmeltunnel|xt-route|tailscale|virtualbox|hyper-v|vethernet|vmware|loopback", re.I)
 EXIT_CHECK_EVERY = 60
+LIVE_PING_EVERY = 5
 POLL_EVERY = 3
 RESOLVE_EVERY = 300
 NOTIFY_COOLDOWN = 90
@@ -338,10 +340,11 @@ def install_pac(cfg: dict, on: bool, refresh: bool = False) -> None:
         if not is_our_pac(current, cfg):
             cfg["prev_autoconfig"] = current
         _reg_set(INET_KEY, "AutoConfigURL", fresh_pac_url(cfg))
+        _notify_inet_changed()
     elif not on and is_our_pac(current, cfg):
         _reg_set(INET_KEY, "AutoConfigURL", cfg.get("prev_autoconfig"))
         cfg["prev_autoconfig"] = None
-    _notify_inet_changed()
+        _notify_inet_changed()
 
 
 def _read_json(path: str) -> dict:
@@ -480,16 +483,20 @@ def scan(cfg: dict, targets: dict, procs=None, conns=None) -> dict:
     targets: profile id -> (ip set, network list) the profile's sites live on.
     Returns {(profile id, app index): {"pids": set, "via": int, "direct": int}}.
     """
+    watched = [(p, profiles.watched_apps(p)) for p in cfg["profiles"]]
+    if not any(apps for _, apps in watched):
+        return {}
     procs = list_processes() if procs is None else procs
     owner, result = {}, {}
-    for p in cfg["profiles"]:
-        for i, app in enumerate(p["apps"]):
+    for p, apps in watched:
+        for i, app in enumerate(apps):
             key = (p["id"], i)
             result[key] = {"pids": set(), "via": 0, "direct": 0}
             for pid, exe in procs:
                 if profiles.app_matches(app, exe):
                     result[key]["pids"].add(pid)
-                    owner.setdefault(pid, []).append(key)
+                    if i < len(p["apps"]):
+                        owner.setdefault(pid, []).append(key)
     if not owner:
         return result
     conns = established() if conns is None else conns
@@ -680,10 +687,13 @@ class Engine:
         self.lock = threading.Lock()
         self.cfg_lock = threading.RLock()
         self.targets: dict = {}
+        self._ping_history = {k: deque(maxlen=60) for k in ("vpn_ping", "server_ping")}
+        self._network_rates = deque(maxlen=60)
         self._resolved_at = 0.0
         self.state = {"vpn": None, "tunnel": False, "exit_ok": None, "exit_ip": None, "exit_loc": None,
                       "exit_ms": None, "exit_at": 0, "checking": False, "since": None,
-                      "apps": {}, "pac": pac_installed(self.cfg), "autostart": autostart_enabled(),
+                      "apps": {}, "pac": pac_installed(self.cfg), "pac_ready": False,
+                      "server_ping": None, "vpn_ping": None, "autostart": autostart_enabled(),
                       "route": {"status": "off", "error": "", "progress": 0, "checks": {}, "checking": False,
                                 "phys": None, "vpn": None, "dns": None},
                       "servers": {"checking": False, "done": 0, "total": 0, "error": "", "updating": False},
@@ -712,6 +722,10 @@ class Engine:
             s["update"] = dict(self.state["update"])
             s["servers"] = dict(self.state["servers"])
             return s, self.level, list(self.problems)
+
+    def network_snapshot(self):
+        with self.lock:
+            return tuple(self._network_rates), {k: tuple(v) for k, v in self._ping_history.items()}
 
     def take_notes(self) -> list[tuple[str, str]]:
         with self.lock:
@@ -837,7 +851,7 @@ class Engine:
         PacHandler.body = pac_text(self.cfg).encode()
         for target in (self._serve_pac, self._tunnel, self._exit_checker, self._monitor, self._route_checker,
                        self._update_checker, self._subscription_updater,
-                       self._traffic_counter, self._list_updater):
+                       self._traffic_counter, self._list_updater, self._server_ping_worker, self._vpn_ping_worker):
             threading.Thread(target=logged(target), daemon=True).start()
         if routing.helper_alive(data_dir()) or (self.cfg["route_enabled"] and self.cfg["route_on_start"]):
             self._route_bg(self._route_start)  # take over a running helper or start as the user left it
@@ -937,16 +951,27 @@ class Engine:
         seen: dict[str, tuple[int, int]] = {}
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         saved_at = time.time()
+        previous_totals = None
         while self.running:
             time.sleep(5)
             if self.state["route"]["status"] != "running":
                 seen.clear()
+                previous_totals = None
                 continue
             try:
                 with opener.open(f"http://127.0.0.1:{routing.STATS_PORT}/connections", timeout=4) as r:
-                    conns = json.loads(r.read().decode()).get("connections") or []
+                    payload = json.load(r)
+                    conns = payload.get("connections") or []
             except Exception:  # noqa: BLE001 — sing-box restarting: next round
                 continue
+            totals = (time.monotonic(), payload.get("downloadTotal"), payload.get("uploadTotal"))
+            if all(isinstance(n, int) for n in totals[1:]):
+                if previous_totals and all(a >= b for a, b in zip(totals[1:], previous_totals[1:])):
+                    dt = max(totals[0] - previous_totals[0], 0.1)
+                    with self.lock:
+                        self._network_rates.append((totals[0], int((totals[1] - previous_totals[1]) / dt),
+                                                    int((totals[2] - previous_totals[2]) / dt)))
+                previous_totals = totals
             add: dict[str, int] = {}
             alive = {}
             pick = self.cfg.get("vpn_server") or "auto"
@@ -1470,6 +1495,46 @@ class Engine:
     def check_url(self) -> str:
         return next((p["check_url"] for p in pac_profiles(self.cfg) if p["check_url"]), FALLBACK_CHECK)
 
+    def _server_ping_worker(self) -> None:
+        self._live_ping("server_ping", lambda: (self.cfg["local_proxy_port"], self.proc)
+                        if self.state["tunnel"] and self.cfg.get("server_enabled", True) else None)
+
+    def _vpn_ping_worker(self) -> None:
+        def path():
+            cfg = self.cfg
+            route = self.state["route"]
+            if route["status"] != "running" or not cfg.get("route_enabled"):
+                return None
+            if cfg.get("vpn_source") == "servers":
+                if not cfg.get("servers"):
+                    return None
+            elif not route.get("vpn"):
+                return None
+            return routing.CHECK_PORTS["vpn"], (cfg.get("vpn_source"), cfg.get("vpn_server"), route.get("vpn"))
+
+        self._live_ping("vpn_ping", path)
+
+    def _live_ping(self, key: str, path) -> None:
+        """Measure a small HTTPS request through one active path, independently of the other."""
+        previous, due = None, 0.0
+        while self.running:
+            current = path()
+            if current != previous:
+                with self.lock:
+                    self.state[key] = None
+                previous, due = current, 0.0
+            if current and time.monotonic() >= due:
+                due = time.monotonic() + LIVE_PING_EVERY
+                try:
+                    ms = routing.measure_latency(current[0])
+                except OSError:
+                    ms = None
+                if self.running and path() == current:
+                    with self.lock:
+                        self.state[key] = ms
+                        self._ping_history[key].append((time.monotonic(), ms))
+            time.sleep(0.5)
+
     def _exit_checker(self) -> None:
         while self.running:
             self._exit_now.wait(EXIT_CHECK_EVERY)
@@ -1539,8 +1604,9 @@ class Engine:
             pac = pac_installed(cfg)
             if not pac and pac_profiles(cfg) and cfg.get("server_enabled", True):
                 pac = self._restore_pac()
+            pac_ready = pac and port_open(cfg["pac_port"])
             with self.lock:
-                self.state.update(vpn=vpn, tunnel=up, apps=apps, pac=pac)
+                self.state.update(vpn=vpn, tunnel=up, apps=apps, pac=pac, pac_ready=pac_ready)
                 if not up:
                     self.state.update(exit_ok=None)
                 self.level, self.problems = evaluate(cfg, self.state)
