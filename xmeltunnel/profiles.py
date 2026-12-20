@@ -27,7 +27,34 @@ import re
 METHODS = ("system", "claude_code")
 TARGETS = ("server", "vpn", "direct", "block")
 
+PRESET_GROUPS = (
+    ("General", ("custom", "blocked", "ru-blocked", "ru-sites")),
+    ("Messaging", ("discord", "telegram", "whatsapp")),
+    ("Video and music", ("youtube", "spotify", "twitch")),
+    ("Games", ("steam", "roblox")),
+    ("Privacy", ("ads",)),
+    ("AI services", ("claude", "chatgpt", "gemini", "grok", "perplexity")),
+    ("Development", ("antigravity", "cursor", "windsurf", "copilot")),
+)
+
+
+def _vpn_preset(pid: str, name: str, *entries: str) -> dict:
+    return {"id": pid, "name": name, "target": "vpn", "entries": list(entries),
+            "domains": [], "nets": [], "check_url": "", "apps": []}
+
+
 PRESETS = [
+    _vpn_preset("discord", "Discord", "Discord.exe", "discord.com", "discord.gg", "discordapp.com",
+                "discordapp.net", "discord.media"),
+    _vpn_preset("telegram", "Telegram", "Telegram.exe", "telegram.org", "t.me", "telegram.me"),
+    _vpn_preset("whatsapp", "WhatsApp", "WhatsApp.exe", "whatsapp.com", "whatsapp.net", "wa.me"),
+    _vpn_preset("youtube", "YouTube", "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com",
+                "youtube-nocookie.com", "youtubei.googleapis.com"),
+    _vpn_preset("spotify", "Spotify", "Spotify.exe", "spotify.com", "scdn.co", "spotifycdn.com"),
+    _vpn_preset("twitch", "Twitch", "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net"),
+    _vpn_preset("steam", "Steam", "steam.exe", "steamwebhelper.exe", "steampowered.com", "steamcommunity.com",
+                "steamstatic.com", "steamcontent.com"),
+    _vpn_preset("roblox", "Roblox", "RobloxPlayerBeta.exe", "roblox.com", "rbxcdn.com"),
     {
         "id": "claude",
         "name": "Claude",
@@ -158,6 +185,7 @@ PRESETS = [
     },
     {
         "id": "custom",
+        "target": "vpn",
         "name": "Empty profile",
         "domains": [],
         "nets": [],
@@ -204,6 +232,8 @@ def normalize(p: dict) -> dict:
     out = {"id": str(p.get("id") or "custom"), "name": str(p.get("name") or "Profile"),
            "enabled": bool(p.get("enabled", False)), "check_url": str(p.get("check_url") or "")}
     out["target"] = p.get("target") if p.get("target") in TARGETS else "server"
+    if out["target"] == "vpn" and isinstance(p.get("vpn_server"), str) and p["vpn_server"]:
+        out["vpn_server"] = p["vpn_server"]
     entries = p.get("entries")
     if not isinstance(entries, list):
         entries = list(p.get("domains", []))
@@ -235,15 +265,26 @@ def watched_apps(profile: dict) -> list[dict]:
 
     apps = list(profile["apps"])
     names = {app["name"].casefold() for app in apps}
-    for exe in parse_list(profile["entries"])["procs"]:
-        if exe.casefold() not in names and not any(app_matches(app, "\\\\" + exe) for app in apps):
+    parsed = parse_list(profile["entries"])
+    for exe in parsed["procs"]:
+        if exe.casefold() not in names and not any(app_matches(app, "\\\\" + exe) for app in profile["apps"]):
             apps.append({"name": exe, "match": r"(?:^|[\\\\/])" + re.escape(exe) + "$"})
             names.add(exe.casefold())
+    for path in dict.fromkeys(parsed["paths"]):
+        apps.append({"name": path.split("\\")[-1], "match": "^" + re.escape(path) + "$", "path": path})
+    for folder in dict.fromkeys(parsed["folders"]):
+        name = folder.rstrip("\\").split("\\")[-1] or folder
+        apps.append({"name": name + "\\", "match": "^" + re.escape(folder), "folder": folder})
     return apps
 
 
 def app_matches(app: dict, exe_path: str) -> bool:
-    return bool(exe_path) and re.search(app["match"], exe_path, re.I) is not None
+    if not exe_path:
+        return False
+    if "\\" not in exe_path and "/" not in exe_path and "method" in app:
+        # Protected processes may expose a basename only. Path-specific watchers still require a path.
+        exe_path = "\\" + exe_path
+    return re.search(app["match"], exe_path, re.I) is not None
 
 
 def matches_domain(host: str, domains: list[str]) -> bool:
@@ -256,7 +297,7 @@ def counts(p: dict) -> dict:
     from xmeltunnel.routing import parse_list
 
     parsed = parse_list(p["entries"])
-    return {"sites": len(parsed["domains"]), "apps": len(parsed["procs"]) + len(parsed["folders"]),
+    return {"sites": len(parsed["domains"]), "apps": sum(len(parsed[k]) for k in ("procs", "paths", "folders")),
             "nets": len(parsed["cidrs"]), "lists": len(parsed["lists"])}
 
 
@@ -267,4 +308,4 @@ def needs_routing(p: dict) -> bool:
     if p["target"] != "server":
         return True
     parsed = parse_list(p["entries"])
-    return bool(parsed["procs"] or parsed["folders"] or parsed["cidrs"] or parsed["lists"])
+    return bool(parsed["procs"] or parsed["paths"] or parsed["folders"] or parsed["cidrs"] or parsed["lists"])

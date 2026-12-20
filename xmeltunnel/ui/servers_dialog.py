@@ -82,7 +82,14 @@ class ServersDialog(FramelessDialog):
         self.setMinimumSize(980, 640)
         self.resize(1160, 780)
         self._auto_checked = False
+        self._auto_timer = QTimer(self, singleShot=True)
+        self._auto_timer.timeout.connect(self.auto_check)
+        self.finished.connect(self._auto_timer.stop)
         self._sig = None
+        self._shown = 0
+        self._hidden = set()
+        self._traffic_items = []
+        self._pick = None
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(24, 16, 24, 16)
         lay.setSpacing(10)
@@ -119,19 +126,22 @@ class ServersDialog(FramelessDialog):
         flt.setSpacing(8)
         self.search = QLineEdit()
         self.search.setPlaceholderText(tr("Search by name or address"))
-        self.search.textChanged.connect(self.fill)
+        self.search_timer = QTimer(self, interval=180, singleShot=True)
+        self.search_timer.timeout.connect(self.filter_rows)
+        self.search.textChanged.connect(lambda: self.search_timer.start())
+        self.finished.connect(self.search_timer.stop)
         flt.addWidget(self.search, 2)
         self.country = QComboBox()
-        self.country.currentIndexChanged.connect(self.fill)
+        self.country.currentIndexChanged.connect(self.filter_rows)
         flt.addWidget(self.country, 1)
         self.proto = QComboBox()
         self.proto.addItem(tr("All protocols"), "")
         for key, title in servers.PROTOCOLS.items():
             self.proto.addItem(title, key)
-        self.proto.currentIndexChanged.connect(self.fill)
+        self.proto.currentIndexChanged.connect(self.filter_rows)
         flt.addWidget(self.proto, 1)
         self.working = QCheckBox(tr("Only working"))
-        self.working.toggled.connect(self.fill)
+        self.working.toggled.connect(self.filter_rows)
         flt.addWidget(self.working)
         self.b_check = QPushButton(tr("Check ping"), objectName="primary")
         self.b_check.setToolTip(tr("A real request through every shown server: the ping is the time it takes, "
@@ -143,7 +153,7 @@ class ServersDialog(FramelessDialog):
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels([tr(c) if c else "" for c in COLS])
         self.table.horizontalHeaderItem(5).setToolTip(tr("Traffic through this server while XmelTunnel's VPN used it: ↓ received, ↑ sent."))
-        self.table.horizontalHeaderItem(4).setToolTip(tr("Median of 3 real requests through the server. Click to sort."))
+        self.table.horizontalHeaderItem(4).setToolTip(tr("Latency measured by sing-box. Click to sort."))
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -166,12 +176,16 @@ class ServersDialog(FramelessDialog):
         self.ping_auto.toggled.connect(self.on_ping_auto)
         lay.addWidget(self.ping_auto)
         self.status = QLabel(objectName="note")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
         row = QHBoxLayout()
         rb = QPushButton(tr("Delete selected"), objectName="dangerSmall")
         rb.clicked.connect(self.on_delete)
         row.addWidget(rb)
+        self.b_backup = QPushButton(tr("Backups…"), objectName="small")
+        self.b_backup.clicked.connect(self.on_backups)
+        row.addWidget(self.b_backup)
         row.addStretch()
         self.b_auto = QPushButton(objectName="small")
         self.b_auto.clicked.connect(self.on_auto)
@@ -182,19 +196,21 @@ class ServersDialog(FramelessDialog):
         close = QPushButton(tr("Close"))
         close.clicked.connect(self.accept)
         row.addWidget(close)
-        for w in (rb, self.b_auto, use, close, self.b_check):
+        for w in (rb, self.b_backup, self.b_auto, use, close, self.b_check):
             w.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)  # never squeezed
         lay.addLayout(row)
 
         self.timer = QTimer(self, interval=700)
         self.timer.timeout.connect(self.tick)
+        self.finished.connect(self.timer.stop)
+        self.finished.connect(self.deleteLater)
         self.timer.start()
         self.fill()
-        QTimer.singleShot(400, self.auto_check)
+        self._auto_timer.start(400)
 
     def auto_check(self) -> None:
         """Check the shown servers by itself if their ping is missing or old (unless turned off)."""
-        if not self.engine.cfg.get("ping_auto", True):
+        if not self.engine.cfg.get("ping_auto", True) or not self.isVisible():
             return
         checks = self._checks()
         stale = [s["id"] for s in self.visible()
@@ -229,8 +245,34 @@ class ServersDialog(FramelessDialog):
             out.append(s)
         return out
 
+    def filter_rows(self) -> None:
+        self.search_timer.stop()
+        allowed = {s["id"] for s in self.visible()}
+        self.table.setUpdatesEnabled(False)
+        try:
+            hidden = {i for i, (marker, _) in enumerate(self._traffic_items) if marker.sid not in allowed}
+            if hidden != self._hidden:
+                self.table.clearSelection()
+                for i in self._hidden - hidden:
+                    self.table.setRowHidden(self._traffic_items[i][0].row(), False)
+                for i in hidden - self._hidden:
+                    self.table.setRowHidden(self._traffic_items[i][0].row(), True)
+                self._hidden = hidden
+        finally:
+            self.table.setUpdatesEnabled(True)
+        self._shown = self.table.rowCount() - len(hidden)
+        cc = self.country.currentData()
+        self.b_auto.setText(tr("Automatically: fastest in {country}", country=country_name(cc)) if cc
+                            else tr("Automatically: the fastest"))
+        self.tick()
+
     def fill(self) -> None:
+        self.search_timer.stop()
         cfg = self.engine.cfg
+        signature = self._signature()
+        if signature == self._sig:
+            self.filter_rows()
+            return
         # countries in the filter, with counts
         counts: dict[str, int] = {}
         self._checks_now = self._checks()
@@ -247,12 +289,20 @@ class ServersDialog(FramelessDialog):
         self.country.setCurrentIndex(max(0, self.country.findData(keep)))
         self.country.blockSignals(False)
 
-        subs = {s["id"]: (s.get("title") or s["url"]) for s in cfg.get("subscriptions") or []}
+        subs = {s["id"]: (s.get("title") or tr("Subscription")) for s in cfg.get("subscriptions") or []}
         checks = self._checks()
-        traffic = dict(cfg.get("traffic") or {})
+        self._traffic = cfg.get("traffic")
+        traffic = self._traffic or {}
         pick = cfg.get("vpn_server") or "auto"
-        rows = self.visible()
+        pick = cfg.get("_switched", {}).get(pick, pick)
+        rows = list(cfg.get("servers") or [])
+        self._pick = pick
         self.table.setUpdatesEnabled(False)
+        self.table.clearSelection()
+        for i in self._hidden:
+            self.table.setRowHidden(self._traffic_items[i][0].row(), False)
+        self._hidden.clear()
+        self._traffic_items = []
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(rows))
         for r, s in enumerate(rows):
@@ -282,8 +332,10 @@ class ServersDialog(FramelessDialog):
             if chk and chk.get("error"):
                 cells[4].setToolTip(chk["error"])
             cells[0].setForeground(QColor(theme.C["success"]))
+            cells[0].sid = s["id"]
+            self._traffic_items.append((cells[0], cells[5]))
+            cells[0].setData(Qt.ItemDataRole.UserRole, s["id"])
             for c, item in enumerate(cells):
-                item.setData(Qt.ItemDataRole.UserRole, s["id"])
                 self.table.setItem(r, c, item)
         self.table.setSortingEnabled(True)
         header = self.table.horizontalHeader()
@@ -302,7 +354,8 @@ class ServersDialog(FramelessDialog):
                 extra = " · " + tr("{used:.1f} of {total:.0f} GB", used=used, total=info["total"] / 2**30)
             if info.get("expire"):
                 extra += " · " + tr("until {date}", date=time.strftime("%d.%m.%Y", time.localtime(info["expire"])))
-            text = f"{sub.get('title') or sub['url']} — " + tr("servers: {n}", n=sub.get("count", 0)) + \
+            label = sub.get("title") or (tr("Subscription") + " · " + sub["id"][:6])
+            text = f"{label} — " + tr("servers: {n}", n=sub.get("count", 0)) + \
                 f" · {ago_short(sub.get('updated_at', 0))}{extra}"
             skipped = sub.get("skipped") or {}
             if skipped:
@@ -311,22 +364,19 @@ class ServersDialog(FramelessDialog):
                 text += "  ⚠ " + sub["error"]
             it = QListWidgetItem(text)
             it.setData(Qt.ItemDataRole.UserRole, sub["id"])
-            tip = sub["url"]
+            tip = label
             if skipped:  # what the subscription had that XmelTunnel cannot use
                 tip += "\n\n" + tr("Skipped servers:") + "\n" + "\n".join(
                     f"{skip_reason(r)}: {n}" for r, n in sorted(skipped.items(), key=lambda kv: -kv[1]))
             it.setToolTip(tip)
             self.subs.addItem(it)
-        cc = self.country.currentData()
-        self.b_auto.setText(tr("Automatically: fastest in {country}", country=country_name(cc)) if cc
-                            else tr("Automatically: the fastest"))
-        self._sig = self._signature()
-        self.tick()
+        self._sig = signature
+        self.filter_rows()
 
     def _sample_width(self, col: int) -> int:
         fm = self.table.fontMetrics()
         texts = {self.table.item(r, col).text() for r in range(self.table.rowCount()) if self.table.item(r, col)}
-        icon = 26 if col in (1, 5) else 0
+        icon = 26 if col in (1, 6) else 0
         return max((fm.horizontalAdvance(t) for t in texts), default=40) + icon
 
     def _flag(self, code: str) -> QIcon:
@@ -337,29 +387,58 @@ class ServersDialog(FramelessDialog):
 
     def _signature(self):
         cfg = self.engine.cfg
-        checks = cfg.get("server_checks") or {}
-        return (len(cfg.get("servers") or []), len(cfg.get("subscriptions") or []), cfg.get("vpn_server"),
-                len(checks), max((v.get("at", 0) for v in checks.values()), default=0),
-                tuple(s.get("updated_at") for s in cfg.get("subscriptions") or []))
+        # The engine replaces these collections when new data arrives.
+        return (id(cfg.get("servers")), id(cfg.get("server_checks")),
+                tuple((s["id"], s.get("updated_at")) for s in cfg.get("subscriptions") or []))
+
+    def refresh_traffic(self) -> None:
+        traffic = self.engine.cfg.get("traffic")
+        pick = self.engine.cfg.get("vpn_server") or "auto"
+        pick = self.engine.cfg.get("_switched", {}).get(pick, pick)
+        if pick != self._pick:
+            for marker, _ in self._traffic_items:
+                if marker.sid in (pick, self._pick):
+                    marker.key = 0 if marker.sid == pick else 1
+                    marker.setText("●" if marker.key == 0 else "")
+            self._pick = pick
+        if traffic is self._traffic:
+            return
+        self._traffic = traffic
+        for marker, item in self._traffic_items:
+            key = "srv:" + marker.sid
+            value = -(traffic or {}).get(key, 0)
+            if item.key != value:
+                item.key = value
+                item.setText(fmt_traffic(traffic or {}, key))
 
     def tick(self) -> None:
         st = self.engine.snapshot()[0]["servers"]
         if self._signature() != self._sig and not st["checking"]:
             self.fill()
             return
+        self.refresh_traffic()
         total = len(self.engine.cfg.get("servers") or [])
         pick = self.engine.cfg.get("vpn_server") or "auto"
         current = tr("automatically, the fastest") if pick == "auto" else \
             tr("automatically, the fastest in {country}", country=country_name(pick[5:])) if pick.startswith("auto:") \
-            else next((servers.display_name(s["name"]) for s in self.engine.cfg["servers"] if s["id"] == pick), "—")
-        parts = [tr("Servers: {n}, shown: {m}", n=total, m=self.table.rowCount()), tr("In use: {name}", name=current)]
+            else next((servers.display_name(s["name"]) for s in self.engine.cfg["servers"] if s["id"] == pick),
+                      tr("Server missing"))
+        parts = [tr("Servers: {n}, shown: {m}", n=total, m=self._shown), tr("Primary · {name}", name=current)]
+        cfg = self.engine.cfg
+        self.b_backup.setEnabled(bool(total or cfg.get("vpn_backups")))
+        switched = cfg.get("_switched", {}).get(pick)
+        if switched:
+            name = next((servers.display_name(s["name"]) for s in cfg["servers"] if s["id"] == switched), "—")
+            parts.append(tr("Backup in use · {name}", name=name))
+        elif cfg.get("vpn_backups"):
+            parts.append(tr("Backup rules · {n}", n=len(cfg["vpn_backups"])))
         self.b_check.setEnabled(not st["checking"])
         self.b_check.setText(tr("Checking… {done} of {total}", done=st["done"], total=st["total"]) if st["checking"]
                              else tr("Check ping"))
         was = getattr(self, "_was_updating", False)
         self._was_updating = bool(st.get("updating"))
         if was and not st.get("updating"):
-            QTimer.singleShot(300, self.auto_check)  # a subscription brought new servers: show their ping
+            self._auto_timer.start(300)  # a subscription brought new servers: show their ping
         if st["checking"]:
             parts.append(tr("Checking… {done} of {total}", done=st["done"], total=st["total"]))
         elif st.get("updating"):
@@ -388,6 +467,8 @@ class ServersDialog(FramelessDialog):
     def _selected_ids(self) -> list[str]:
         ids = []
         for idx in self.table.selectionModel().selectedRows():
+            if self.table.isRowHidden(idx.row()):
+                continue
             sid = self.table.item(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
             if sid not in ids:
                 ids.append(sid)
@@ -399,10 +480,19 @@ class ServersDialog(FramelessDialog):
             self.engine.save()
 
     def on_use(self) -> None:
+        if self.search_timer.isActive():
+            return
         ids = self._selected_ids()
         if ids:
             self.engine.set_vpn_server(ids[0])
             self.fill()
+
+    def on_backups(self):
+        from xmeltunnel.ui.backups import BackupsDialog
+
+        ids = [] if self.search_timer.isActive() else self._selected_ids()
+        if BackupsDialog(self, self.engine, ids[0] if len(ids) == 1 else "").exec():
+            self.tick()
 
     def on_auto(self) -> None:
         cc = self.country.currentData()
@@ -414,6 +504,8 @@ class ServersDialog(FramelessDialog):
         self.tick()
 
     def on_delete(self) -> None:
+        if self.search_timer.isActive():
+            return
         ids = self._selected_ids()
         if ids and confirm(self, tr("Delete"), tr("Delete the selected servers: {n}?", n=len(ids)), yes=tr("Delete"),
                            danger=True):

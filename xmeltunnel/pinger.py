@@ -75,9 +75,10 @@ def _opener(port: int):
     return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
 
 
-def _delay(api_port: int, tag: str) -> int:
+def _delay(api_port: int, tag: str, url: str = routing.LIVE_URL) -> int:
     """sing-box's URL test of one outbound, in ms: the same number sing-box clients (Throne…) show."""
-    q = urllib.parse.urlencode({"url": LATENCY_URL, "timeout": TIMEOUT * 1000})
+    tag = urllib.parse.quote(tag, safe="")
+    q = urllib.parse.urlencode({"url": url, "timeout": TIMEOUT * 1000})
     req = urllib.request.Request(f"http://127.0.0.1:{api_port}/proxies/{tag}/delay?{q}")
     no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with no_proxy.open(req, timeout=TIMEOUT + 3) as r:
@@ -107,8 +108,7 @@ def _check_one(port: int, api_port: int = 0, tag: str = "") -> dict:
     if times:
         try:
             with opener.open(TRACE_URL, timeout=TIMEOUT) as r:
-                kv = dict(ln.split("=", 1) for ln in r.read(4096).decode("ascii", "replace").splitlines() if "=" in ln)
-            out["exit_ip"], out["exit_loc"] = kv.get("ip", ""), kv.get("loc", "")
+                out["exit_ip"], out["exit_loc"] = routing.parse_exit_trace(r.read(4096).decode("ascii", "replace"))
         except Exception:  # noqa: BLE001 — latency is known, the exit just stays unknown
             pass
     return out

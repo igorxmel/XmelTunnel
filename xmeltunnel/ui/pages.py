@@ -22,8 +22,9 @@ def page_head(lay: QVBoxLayout, title: str, subtitle: str) -> None:
 
 
 class LogPage(QWidget):
-    def __init__(self):
+    def __init__(self, engine):
         super().__init__(objectName="page")
+        self.engine = engine
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 16)
         lay.setSpacing(12)
@@ -33,6 +34,9 @@ class LogPage(QWidget):
         self.text.setStyleSheet("QPlainTextEdit { font-family: Consolas, monospace; font-size: 9pt; }")
         lay.addWidget(self.text, 1)
         row = QHBoxLayout()
+        events = QPushButton(tr("Network events"), objectName="primary")
+        events.clicked.connect(self.open_events)
+        row.addWidget(events)
         for title, fn in ((tr("Refresh"), self.load), (tr("Open the file"), self.open_file),
                           (tr("Open the folder"), lambda: os.startfile(core.data_dir()))):  # noqa: S606
             b = QPushButton(title, objectName="small")
@@ -41,10 +45,16 @@ class LogPage(QWidget):
         row.addStretch()
         lay.addLayout(row)
 
+    def open_events(self):
+        from xmeltunnel.ui.events import EventsDialog
+
+        EventsDialog(self, self.engine).exec()
+
     def load(self) -> None:
         try:
-            with open(core.log_path(), encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()[-600:]
+            with open(core.log_path(), "rb") as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 256 * 1024))
+                lines = f.read(256 * 1024).decode("utf-8", "replace").splitlines(keepends=True)[-600:]
         except OSError:
             lines = [tr("The log is empty.")]
         self.text.setPlainText("".join(lines))

@@ -7,7 +7,7 @@ from __future__ import annotations
 DARK = {
     "bg": "#0b0b0c", "surface": "#141416", "surface_hover": "#1b1b1e", "elevated": "#202024",
     "border": "#282830", "border_strong": "#3a3a44",
-    "text": "#f2f2f3", "text_dim": "#9f9fa6", "text_muted": "#68686f", "text_inverted": "#0b0b0c",
+    "text": "#f2f2f3", "text_dim": "#9f9fa6", "text_muted": "#909098", "text_inverted": "#0b0b0c",
     "success": "#4cc38a", "danger": "#f0616d", "warning": "#d9a441", "info": "#6a6a72",
     "accent": "#f2f2f3", "accent_hover": "#ffffff", "bar": "#0e0e10",
     "danger_bg": "#2a1215", "knob": "#f2f2f3",
@@ -18,7 +18,7 @@ DARK = {
 LIGHT = {
     "bg": "#e8eaee", "surface": "#ffffff", "surface_hover": "#f0f1f5", "elevated": "#ffffff",
     "border": "#d2d6de", "border_strong": "#a8adb8",
-    "text": "#16161a", "text_dim": "#55555f", "text_muted": "#85858f", "text_inverted": "#ffffff",
+    "text": "#16161a", "text_dim": "#55555f", "text_muted": "#646470", "text_inverted": "#ffffff",
     "success": "#118a52", "danger": "#c02632", "warning": "#8a5a08", "info": "#9a9aa3",
     "accent": "#16161a", "accent_hover": "#000000", "bar": "#dfe2e8",
     "danger_bg": "#fbe9eb", "knob": "#ffffff",
@@ -156,10 +156,13 @@ QPushButton#picker {{ background: {c['surface']}; border: 1px solid {c['border_s
                      padding: 6px 10px; text-align: left; }}
 QPushButton#picker:hover {{ border-color: {c['text_muted']}; }}
 QFrame#Sidebar {{ background: {c['bar']}; border-right: 1px solid {c['border']}; }}
+QPushButton#routeLink {{ background: transparent; padding: 1px 0; border: none; text-align: left; }}
+QPushButton#routeLink:hover {{ color: {c['t_vpn']}; text-decoration: underline; }}
 QPushButton#navItem {{ background: transparent; border: none; border-radius: 8px; padding: 9px 14px;
                       text-align: left; color: {c['text_dim']}; font-size: 10.5pt; }}
 QPushButton#navItem:hover {{ background: {c['surface_hover']}; color: {c['text']}; }}
 QPushButton#navItem:checked {{ background: {c['elevated']}; color: {c['text']}; font-weight: 600; }}
+QPushButton#conflicts {{ padding: 4px 10px; font-size: 9pt; color: {c['warning']}; border-radius: 6px; }}
 QPushButton#small {{ padding: 4px 12px; border-radius: 6px; font-size: 9pt; }}
 QPushButton#small[accent="true"] {{ background: {c['accent']}; color: {c['text_inverted']}; border: none; font-weight: 600; }}
 QPushButton#small[accent="true"]:hover {{ background: {c['accent_hover']}; }}

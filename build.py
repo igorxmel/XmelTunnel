@@ -63,7 +63,8 @@ def sha256(path: str) -> None:
 def main() -> None:
     os.chdir(ROOT)
     os.makedirs("build", exist_ok=True)
-    nums = [int(x) for x in __version__.split(".")] + [0] * 4
+    numeric_version = __version__.split("-", 1)[0]
+    nums = [int(x) for x in numeric_version.split(".")] + [0] * 4
     with open("build/version_info.txt", "w", encoding="utf-8") as f:
         f.write(VERSION_INFO.format(tup=tuple(nums[:4]), ver=__version__, name=APP_NAME, publisher=PUBLISHER,
                                     description=DESCRIPTION, url=URL))
@@ -79,7 +80,8 @@ def main() -> None:
     if not iscc:
         print("Inno Setup not found: installer skipped")
         return
-    subprocess.run([iscc, "/Q", f"/DAppVersion={__version__}", f"/DAppPublisher={PUBLISHER}", f"/DAppURL={URL}",
+    subprocess.run([iscc, "/Q", f"/DAppVersion={__version__}", f"/DNumericVersion={numeric_version}",
+                    f"/DAppPublisher={PUBLISHER}", f"/DAppURL={URL}",
                     "installer.iss"], check=True)
     sha256("dist/XmelTunnel-Setup.exe")
     print("built:", ", ".join(sorted(os.listdir("dist"))))

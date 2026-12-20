@@ -9,14 +9,17 @@ import time
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QSizePolicy, QStackedWidget, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
-                             QSystemTrayIcon, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel,
+                             QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon,
+                             QTabWidget, QVBoxLayout, QWidget)
 
-from xmeltunnel import APP_NAME, __version__, core, i18n, profiles, updater
+from xmeltunnel import APP_NAME, __version__, conflicts, core, i18n, profiles, servers, updater
 from xmeltunnel.i18n import tr
 from xmeltunnel.ui import theme
 from xmeltunnel.ui.dialogs import TARGET_SHORT, TARGET_TITLES, ProfileDialog, SettingsPanel
 from xmeltunnel.ui.frameless import FramelessWindow, confirm
+from xmeltunnel.ui.network_summary import NetworkSummary
+from xmeltunnel.ui.route_check import RouteCheck
 from xmeltunnel.ui.widgets import (IconButton, KeyValue, Pill, StatusDot, StatusRing, TargetChip, Toggle, app_icon,
                                    card, country_name, divider, flag_pixmap)
 
@@ -26,7 +29,7 @@ INSTANCE_KEY = "xmeltunnel-single-instance"
 def ago(ts: float | None) -> str:
     if not ts:
         return ""
-    s = int(time.time() - ts)
+    s = max(0, int(time.time() - ts))
     if s < 60:
         return tr("{n} s ago", n=s)
     if s < 3600:
@@ -55,8 +58,26 @@ def headline(cfg: dict, level: str, problems: list) -> str:
     return tr("Checking the exit…")
 
 
-def app_state(a: dict | None, enabled: bool) -> tuple[str, str]:
+def route_label(routes, nodes: dict) -> str:
+    names = {key: tr(text) for key, text in TARGET_SHORT}
+    labels = [names.get(path, path) + (" · " + nodes[sid] if sid in nodes else "")
+              for path, sid in sorted(routes)]
+    return " + ".join(dict.fromkeys(labels))
+
+
+def app_state(a: dict | None, enabled: bool, target="server", nodes=None, pin="") -> tuple[str, str]:
     """Label and level for one watched app."""
+    if a and a.get("routes"):
+        routes = set(a["routes"])
+        if a["via"]:
+            routes.add(("server", ""))
+        expected = all(path == target and (not pin or sid == pin) for path, sid in routes)
+        text = route_label(routes, nodes or {})
+        if not enabled:
+            text += " · " + tr("profile off")
+        if len(a["pids"]) > 1:
+            text += tr(" · {n} processes", n=len(a["pids"]))
+        return text, "ok" if expected and enabled else "warn"
     if not a or not a["pids"]:
         return tr("not running"), "unknown"
     n = tr(" · {n} processes", n=len(a["pids"])) if len(a["pids"]) > 1 else ""
@@ -88,7 +109,9 @@ class ProfileRow(QWidget):
         self.chev.clicked.connect(self.toggle_open)
         self.watched = profiles.watched_apps(profile)
         list_ids = list(dict.fromkeys(core.routing.parse_list(profile["entries"])["lists"]))
-        self.has_apps = bool(self.watched or list_ids)
+        self.has_apps = bool(self.watched or list_ids or profile["entries"])
+        self.counts = profiles.counts(profile)
+        self.needs_tun = profiles.needs_routing(profile)
         self.chev.setEnabled(self.has_apps)  # keeps its place, so names line up
         top.addWidget(self.chev, 0, Qt.AlignmentFlag.AlignTop)
         col = QVBoxLayout()
@@ -98,6 +121,7 @@ class ProfileRow(QWidget):
         self.chip = TargetChip()
         name_row.addWidget(self.chip, 0, Qt.AlignmentFlag.AlignVCenter)
         self.name = QLabel(objectName="appName")
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
         name_row.addWidget(self.name)
         self.dot = StatusDot()  # red: an app of this profile goes around it; yellow: goes direct, profile is off
         self.dot.set_level(None)
@@ -134,11 +158,18 @@ class ProfileRow(QWidget):
             r.setContentsMargins(38, 0, 0, 0)
             lbl = QLabel(app["name"], objectName="kvKey")
             lbl.setFixedWidth(150)
+            lbl.setToolTip(app.get("folder") or app.get("path") or app["name"])
+            lbl.setText(lbl.fontMetrics().elidedText(app["name"], Qt.TextElideMode.ElideMiddle, 148))
             pill = Pill("…")
             r.addWidget(lbl)
             r.addWidget(pill, 1)
             apps_lay.addLayout(r)
             self.pills.append(pill)
+        self.live = QLabel(objectName="note")
+        self.live.setTextFormat(Qt.TextFormat.PlainText)
+        self.live.setWordWrap(True)
+        self.live.setIndent(38)
+        apps_lay.addWidget(self.live)
         self.set_open(profile["id"] in win.engine.cfg.get("expanded_profiles", []))
         self.update_from(profile, {})
 
@@ -155,16 +186,29 @@ class ProfileRow(QWidget):
             self.win.engine.cfg["expanded_profiles"] = ids + ([self.pid] if on else [])
             self.win.engine.save()
 
-    def update_from(self, profile: dict, apps: dict, problems: list | None = None) -> None:
+    def update_from(self, profile: dict, apps: dict, problems: list | None = None, active=None, nodes=None) -> None:
+        nodes = nodes or {}
+        cfg = self.win.engine.cfg
+        requested = profile.get("vpn_server", "")
+        pin = core.routing.effective_server(cfg, requested, nodes)
+        missing = pin and (pin not in nodes or cfg.get("vpn_source") != "servers")
+        exhausted = requested and requested in self.win.engine.state["route"].get("exhausted", ())
         self.name.setText(profile["name"])
         mine = [(k, t) for k, t in (problems or []) if k.split(":")[1:2] == [self.pid]]
-        if any(k.startswith("leak") for k, _ in mine):
+        if missing and profile["enabled"]:
+            self.dot.set_level("warn", tr("This server is unavailable. TUN will block this profile until you choose another server."))
+        elif any(k.startswith("leak") for k, _ in mine):
             self.dot.set_level("down", "\n".join(t for _, t in mine))
         elif mine:
             self.dot.set_level("warn", "\n".join(t for _, t in mine))
+        elif exhausted:
+            self.dot.set_level("warn", tr("The primary and backups failed the check. Retrying…"))
+        elif self.pid in getattr(self.win, "_overridden", {}):
+            entry = self.win._overridden[self.pid]
+            self.dot.set_level("warn", tr("Another profile takes priority for {entry}. See Overlaps.", entry=entry))
         else:
             self.dot.set_level(None)
-        c = profiles.counts(profile)
+        c = self.counts
         self.chip.set_target(profile["target"], dict((k, tr(t)) for k, t in TARGET_SHORT)[profile["target"]])
         parts = []
         if c["sites"]:
@@ -175,23 +219,37 @@ class ProfileRow(QWidget):
             parts.append(tr("subnets: {n}", n=c["nets"]))
         if c["lists"]:
             parts.append(tr("lists: {n}", n=c["lists"]))
+        if pin:
+            label = tr("Server missing") if missing else nodes[pin]
+            if pin != requested and not missing:
+                label = tr("Backup · {name}", name=label)
+            parts.insert(0, self.count.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, 200))
         self.count.setText(" · ".join(parts))
-        needs = profiles.needs_routing(profile) and not self.win.engine.cfg["route_enabled"]
-        self.count.setToolTip(tr("Part of this profile works only while the VPN is connected.") if needs else "")
-        style = "warnNote" if needs and profile["enabled"] else "note"
+        needs = self.needs_tun and not self.win.engine.cfg["route_enabled"]
+        self.count.setToolTip(tr("Part of this profile works only while the VPN is connected.") if needs else
+                              label if pin else "")
+        style = "warnNote" if (needs or missing) and profile["enabled"] else "note"
         if self.count.objectName() != style:
             self.count.setObjectName(style)
             self.count.style().unpolish(self.count)
             self.count.style().polish(self.count)
         self.toggle.set_quiet(profile["enabled"])
+        if self.apps_box.isHidden():
+            return
         for i, pill in enumerate(self.pills):
-            a = apps.get((self.pid, i))
-            if i >= len(profile["apps"]) or profile["target"] != "server":
-                running = bool(a and a["pids"])
-                pill.set_state(tr("Running · see Connections for route") if running else tr("not running"),
-                               "ok" if running else "unknown")
-            else:
-                pill.set_state(*app_state(a, profile["enabled"]))
+            pill.set_state(*app_state(apps.get((self.pid, i)), profile["enabled"], profile["target"], nodes, pin))
+        rows = [f"{name or tr('System and unknown')}   →   {route_label(paths, nodes)}"
+                for name, paths in sorted((active or {}).items())]
+        if not rows and not self.watched:
+            rows = [tr("No matching connections") if self.win.engine.state["route"]["status"] == "running"
+                    else tr("Connect the VPN to see active programs.")]
+        self.live.setText("\n".join(rows[:5]) + (f"\n+{len(rows) - 5}" if len(rows) > 5 else ""))
+        self.live.setToolTip("\n".join(rows))
+        self.live.setVisible(bool(rows))
+
+
+def exit_stamp(at):
+    return time.strftime("%d.%m %H:%M:%S", time.localtime(at))
 
 
 def route_path_text(check) -> tuple[str, str, str | None]:
@@ -199,7 +257,9 @@ def route_path_text(check) -> tuple[str, str, str | None]:
         return "—", "unknown", None
     ip, loc = check
     if loc is None:
-        return tr("no answer ({err})", err=ip), "down", None
+        reason = {"TimeoutError": "Timed out", "URLError": "Network check failed",
+                  "ValueError": "Invalid check response"}.get(ip, ip)
+        return tr("no answer ({err})", err=tr(reason)), "down", None
     return f"{ip} · {country_name(loc)}", "ok", loc
 
 
@@ -235,6 +295,7 @@ class VpnCard(QFrame):
         top.addWidget(self.title, 1)
         col.addLayout(top)
         self.sub = QLabel(objectName="note")
+        self.sub.setTextFormat(Qt.TextFormat.PlainText)
         self.sub.setWordWrap(True)
         col.addWidget(self.sub)
         self.ping_line = QLabel(objectName="note")
@@ -305,6 +366,7 @@ class VpnCard(QFrame):
         head.addWidget(self.b_reset_traffic)
         pl.addLayout(head)
         self.pills = {}
+        self.exit_notes = {}
         for key in ("direct", "vpn", "server"):
             r = QHBoxLayout()
             r.setSpacing(8)
@@ -314,15 +376,18 @@ class VpnCard(QFrame):
             p = Pill("—")
             r.addWidget(p, 1)
             pl.addLayout(r)
+            note = QLabel(objectName="dim")
+            note.setTextFormat(Qt.TextFormat.PlainText)
+            note.setWordWrap(True)
+            note.hide()
+            pl.addWidget(note)
             self.pills[key] = p
+            self.exit_notes[key] = note
         self.paths_note = QLabel(tr("Shown while the VPN is connected."), objectName="note")
         pl.addWidget(self.paths_note)
 
     def open_connections(self) -> None:
-        from xmeltunnel.ui.connections_dialog import ConnectionsDialog
-
-        ConnectionsDialog(self.win, self.win.engine).exec()
-        self.win.refresh()
+        self.win.inspect_connections()
 
     def open_servers(self) -> None:
         from xmeltunnel.ui.servers_dialog import ServersDialog
@@ -364,9 +429,16 @@ class VpnCard(QFrame):
         builtin = source == "servers"
         self.picker.setVisible(builtin)
         if builtin:
-            text, cc = self.picker_state(cfg)
-            self.picker.setText(text + "   ▾")
-            self.picker.setIcon(QIcon(flag_pixmap(cc, 18, 13)) if cc else QIcon())
+            switched = cfg.get("_switched", {}).get(cfg.get("vpn_server"))
+            signature = (id(cfg.get("servers")), id(cfg.get("server_checks")), cfg.get("vpn_server"),
+                         switched, i18n.language())
+            if signature != getattr(self, "_picker_sig", None):
+                self._picker_sig = signature
+                text, cc = self.picker_state(cfg)
+                if switched:
+                    text = tr("Primary · {name}", name=text)
+                self.picker.setText(text + "   ▾")
+                self.picker.setIcon(QIcon(flag_pixmap(cc, 18, 13)) if cc else QIcon())
             self.server_line.setText("")
         else:
             self.server_line.setText(tr("Adapter: {name}", name=adapter) if adapter else
@@ -385,6 +457,19 @@ class VpnCard(QFrame):
             where = {"direct": tr("direct"), "vpn": tr("through the VPN"),
                      "server": tr("through your server")}[cfg.get("route_default", "direct")]
             text = tr("Profiles decide, everything else goes {where}.", where=where)
+            main = cfg.get("vpn_server")
+            active = cfg.get("_switched", {}).get(main)
+            if r.get("no_main"):
+                level, title = "warn", tr("Main VPN server unavailable")
+                text = tr("Traffic assigned to the main VPN is blocked. Choose a server.")
+            elif main in r.get("exhausted", ()):
+                level, title = "warn", tr("No server responded")
+                text = tr("The primary and backups failed the check. Retrying…")
+            elif builtin and active:
+                title = tr("VPN on backup")
+                name = next((servers.display_name(s["name"]) for s in cfg["servers"] if s["id"] == active), "—")
+                name = self.sub.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 220)
+                text = tr("Backup in use · {name}", name=name)
         elif status in ("downloading", "starting", "restarting"):
             level, title = "unknown", tr("Connecting…")
             text = {"downloading": tr("Downloading sing-box… {pct}%", pct=r["progress"]),
@@ -428,26 +513,41 @@ class VpnCard(QFrame):
         self.b_check_route.setVisible(status == "running")
         self.b_conns.setVisible(status == "running")
         self.b_reset_traffic.setVisible(any((cfg.get("traffic") or {}).values()))
-        self.paths_note.setVisible(status != "running")
+        self.paths_note.setVisible(status != "running" and not r.get("last_exits"))
         for key, pill in self.pills.items():
             if status != "running":
                 pill.set_state("—", "unknown")
             elif r["checking"] and key not in checks:
                 pill.set_state(tr("checking…"), "warn")
+            elif key == "server" and not cfg.get("server_enabled", True):
+                pill.set_state(tr("disconnected by you"), "unknown")
             elif key == "server" and not cfg.get("ss_key") and not core.link_server(cfg):
                 pill.set_state(tr("not installed"), "unknown")
             else:
                 text, lvl, flag = route_path_text(checks.get(key))
-                used = cfg.get("traffic") or {}
-                pill.setToolTip(text)
-                if used.get(key):
-                    from xmeltunnel.ui.servers_dialog import fmt_traffic
-
-                    # the flag already says the country: its name goes to the tooltip, the traffic fits in full
-                    if flag and lvl == "ok":
-                        text = checks[key][0]
-                    text += f"  ·  {fmt_traffic(used, key)}"
                 pill.set_state(text, lvl, flag)
+                pill.setToolTip(text)
+            last = r.get("last_exits", {}).get(key)
+            note = self.exit_notes[key]
+            current = checks.get(key)
+            lines = []
+            used = cfg.get("traffic") or {}
+            if used.get(key):
+                from xmeltunnel.ui.servers_dialog import fmt_traffic
+
+                lines.append(fmt_traffic(used, key))
+            tip = ""
+            if last:
+                ip, loc, at = last
+                when = exit_stamp(at)
+                if status == "running" and current == (ip, loc):
+                    lines.append(tr("Verified at {time}", time=when))
+                else:
+                    lines.append(tr("Last verified · {ip} · {time}", ip=ip, time=when))
+                tip = f"{ip} · {country_name(loc)} · {when}"
+            note.setText("\n".join(lines))
+            note.setToolTip("\n".join(filter(None, (*lines, tip))))
+            note.setVisible(bool(lines))
 
 
 class MainWindow(FramelessWindow):
@@ -455,21 +555,24 @@ class MainWindow(FramelessWindow):
         super().__init__(APP_NAME, app_icon())
         self.pending_whatsnew: str | None = None
         self.engine = engine
+        self.on_resume = engine.resumed.set
         self.quitting = False
         self.rows: dict[str, ProfileRow] = {}
         self.on_update_ready = None  # set by main(): install and quit
         self.tray = None
         self._profile_sig = None
-        self.setMinimumSize(1160, 760)  # the left menu takes ~200 px; the two cards on top need the rest
+        self.setMinimumSize(880, 530)
         w = engine.cfg.get("window") or []
-        self.resize(*(w[:2] if len(w) >= 2 and w[0] >= 1160 else (1260, 840)))
+        screen = QApplication.primaryScreen().availableGeometry()
+        width, height = w[:2] if len(w) >= 2 and w[0] >= 880 else (1260, 840)
+        self.resize(min(width, screen.width()), min(height, screen.height()))
         self._start_maximized = len(w) >= 3 and bool(w[2])
 
         # a left menu with pages, like ZapretXmel
         root = QHBoxLayout(self.body)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        side = QFrame(objectName="Sidebar")
+        self.side = side = QFrame(objectName="Sidebar")
         side.setFixedWidth(196)
         sl_ = QVBoxLayout(side)
         sl_.setContentsMargins(10, 16, 10, 14)
@@ -486,34 +589,54 @@ class MainWindow(FramelessWindow):
             self.nav_group.addButton(b)
             sl_.addWidget(b)
             self.nav[key] = b
-        for title, action in ((tr("Connections"), self.route_connections),
-                              (tr("Network monitor"), self.open_network_monitor)):
+        tools = [(tr("Connections"), self.route_connections), (tr("Network monitor"), self.open_network_monitor)]
+        for position, (title, action) in enumerate(tools, 1):
             button = QPushButton(title, objectName="navItem")
             button.clicked.connect(action)
-            sl_.addWidget(button)
+            sl_.insertWidget(position, button)
+        sl_.insertWidget(3, divider())
+        personal = QPushButton(tr("My server"), objectName="navItem")
+        personal.setCursor(Qt.CursorShape.PointingHandCursor)
+        personal.clicked.connect(self.open_personal)
+        sl_.insertWidget(5, personal)
         sl_.addStretch()  # the version is in the title bar, the update state on the «Updates» page
         root.addWidget(side)
         root.addWidget(self.stack, 1)
 
         page = QWidget(objectName="page")
-        self.pages = {"overview": page}
-        self.stack.addWidget(page)
-        lay = QVBoxLayout(page)
+        view = QScrollArea()
+        view.setWidgetResizable(True)
+        view.setFrameShape(QFrame.Shape.NoFrame)
+        view.setWidget(page)
+        self.pages = {"overview": view}
+        self.stack.addWidget(view)
+        self.dashboard = lay = QVBoxLayout(page)
         lay.setContentsMargins(24, 20, 24, 16)
         lay.setSpacing(14)
 
         head = QVBoxLayout()
         head.setSpacing(2)
         head.addWidget(QLabel(tr("Overview"), objectName="title"))
-        head.addWidget(QLabel(tr("Profiles decide what goes through your server, the VPN or direct"),
-                              objectName="subtitle"))
-        lay.addLayout(head)
+        self.subtitle = QLabel(objectName="subtitle")
+        self.subtitle.setWordWrap(True)
+        head.addWidget(self.subtitle)
+        header = QHBoxLayout()
+        header.addLayout(head, 1)
+        self.mode = QComboBox()
+        self.mode.setAccessibleName(tr("Overview layout"))
+        self.mode.setToolTip(tr("Choose the layout. Auto shows both controls when a personal server is configured."))
+        for key, title in (("auto", "Layout · Auto"), ("vpn", "VPN and network"), ("both", "Server and VPN")):
+            self.mode.addItem(tr(title), key)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(engine.cfg.get("overview_mode"))))
+        self.mode.currentIndexChanged.connect(self.choose_layout)
+        header.addWidget(self.mode)
+        lay.addLayout(header)
 
         self.route = VpnCard(self)  # created first: its paths go into the «Status» card below
         # two hero cards: your server and the VPN
-        heroes = QHBoxLayout()
+        self.heroes = heroes = QHBoxLayout()
         heroes.setSpacing(14)
-        hero = QFrame(objectName="card")
+        self.personal = hero = QFrame(objectName="card")
         hl = QHBoxLayout(hero)
         hl.setContentsMargins(20, 16, 20, 16)
         hl.setSpacing(18)
@@ -565,6 +688,8 @@ class MainWindow(FramelessWindow):
         hl.addLayout(info, 1)
         heroes.addWidget(hero, 1)
         heroes.addWidget(self.route, 1)
+        self.network = NetworkSummary(self)
+        heroes.addWidget(self.network, 1)
         lay.addLayout(heroes)
 
         # problems banner
@@ -576,9 +701,12 @@ class MainWindow(FramelessWindow):
         self.banner.hide()
         lay.addWidget(self.banner)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        st, sl = card(tr("Status"))
+        self.lower = grid = QHBoxLayout()
+        grid.setSpacing(14)
+        st = QWidget()
+        sl = QVBoxLayout(st)
+        sl.setContentsMargins(2, 12, 2, 0)
+        sl.setSpacing(10)
         self.kv = {k: KeyValue(tr(t)) for k, t in (("vpn", "VPN"), ("tunnel", "SSH tunnel"),
                                                    ("proxy", "Proxy on server"), ("pac", "PAC file"))}
         for w in self.kv.values():
@@ -587,7 +715,15 @@ class MainWindow(FramelessWindow):
         sl.addWidget(divider())
         sl.addWidget(self.route.paths_box)
         sl.addStretch()
-        grid.addWidget(st, 0, 0)
+        tools_card, tools_layout = card()
+        tools_layout.setContentsMargins(14, 4, 14, 12)
+        self.tools = QTabWidget()
+        self.checker = RouteCheck(self)
+        self.tools.addTab(self.checker, tr("Check route"))
+        self.tools.addTab(st, tr("Status and paths"))
+        tools_layout.addWidget(self.tools)
+        self.tools.currentChanged.connect(self.checker.update_live)
+        grid.addWidget(tools_card, 2)
 
         pc = QFrame(objectName="card")
         pl = QVBoxLayout(pc)
@@ -595,6 +731,10 @@ class MainWindow(FramelessWindow):
         pl.setSpacing(8)
         ph = QHBoxLayout()
         ph.addWidget(QLabel(tr("Profiles").upper(), objectName="section"), 1)
+        self.overlap_button = QPushButton(objectName="conflicts")
+        self.overlap_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.overlap_button.clicked.connect(self.show_overlaps)
+        ph.addWidget(self.overlap_button)
         add = QPushButton(tr("Add profile…"), objectName="small")
         add.setCursor(Qt.CursorShape.PointingHandCursor)
         add.clicked.connect(lambda: self.edit_profile(None))
@@ -635,10 +775,11 @@ class MainWindow(FramelessWindow):
         self.p_note = QLabel(objectName="note")
         self.p_note.setWordWrap(True)
         pl.addWidget(self.p_note)
-        grid.addWidget(pc, 0, 1)
-        grid.setColumnStretch(0, 2)
-        grid.setColumnStretch(1, 3)
+        pc.setMinimumHeight(340)
+        grid.addWidget(pc, 3)
         lay.addLayout(grid, 1)
+        self._arrange()
+        self._dual = None
 
         from xmeltunnel.ui.pages import LogPage, UpdatesPage
 
@@ -650,7 +791,7 @@ class MainWindow(FramelessWindow):
         self.settings_slot = QVBoxLayout()
         shl.addLayout(self.settings_slot, 1)
         self.settings_panel = None
-        self.log_page = LogPage()
+        self.log_page = LogPage(self.engine)
         self.updates_page = UpdatesPage(self)
         for key, w in (("settings", self.settings_host), ("log", self.log_page), ("updates", self.updates_page)):
             self.pages[key] = w
@@ -658,8 +799,51 @@ class MainWindow(FramelessWindow):
         self.select("overview")
         self.refresh()
 
+    def _arrange(self):
+        narrow = self.width() < 1130
+        self.side.setFixedWidth(174 if narrow else 196)
+        pad = 14 if narrow else 24
+        self.dashboard.setContentsMargins(pad, 16, pad, 16)
+        direction = QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight
+        self.heroes.setDirection(direction)
+        self.lower.setDirection(direction)
+        self.dashboard.setSpacing(10 if self.height() < 820 else 14)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "lower"):
+            self._arrange()
+
+    def choose_layout(self):
+        with self.engine.cfg_lock:
+            self.engine.cfg["overview_mode"] = self.mode.currentData()
+            self.engine.save()
+        self.refresh()
+
+    def open_personal(self):
+        if self.stack.currentWidget() != self.settings_host:
+            self.open_settings()
+        self.settings_panel.tabs.setCurrentIndex(0)
+
     def route_connections(self) -> None:
-        self.route.open_connections()
+        self.inspect_connections()
+
+    def inspect_connections(self, select="", title="", query=None):
+        from xmeltunnel.ui.connections_dialog import ConnectionsDialog
+
+        dialog = ConnectionsDialog(self, self.engine, select, title, query)
+        dialog.exec()
+        if dialog.route_query:
+            self.show_route_query(dialog.route_query)
+        else:
+            self.refresh()
+
+    def show_route_query(self, query):
+        self.select("overview")
+        self.tools.setCurrentIndex(0)
+        self.checker.fill_query(query)
+        view = self.pages["overview"]
+        view.ensureWidgetVisible(self.checker, 12, 12)
 
     def open_network_monitor(self) -> None:
         from xmeltunnel.ui.inspection import NetworkMonitor
@@ -787,6 +971,16 @@ class MainWindow(FramelessWindow):
         ProfileDialog(self, self.engine, p).exec()
         self.refresh()
 
+    def show_overlaps(self):
+        from xmeltunnel.ui.overlaps import OverlapsDialog
+
+        cfg = self.engine.cfg
+        hits = conflicts.find(cfg)
+        if hits:
+            dialog = OverlapsDialog(self, cfg, hits)
+            if dialog.exec() and dialog.edit_id:
+                self.edit_profile(dialog.edit_id)
+
     def open_log(self) -> None:
         self.select("log")
 
@@ -807,22 +1001,38 @@ class MainWindow(FramelessWindow):
 
     def refresh(self) -> None:
         cfg = self.engine.cfg
-        sig = [(p["id"], tuple(p["entries"]), tuple(a["name"] for a in p["apps"])) for p in cfg["profiles"]]
+        sig = [(p["id"], p["target"], tuple(p["entries"]), tuple((a["name"], a["match"]) for a in p["apps"]))
+               for p in cfg["profiles"]]
         if sig != self._profile_sig:
             self._profile_sig = sig
             self.rebuild_profiles()
+        overlap_sig = (sig, tuple((p["enabled"], p.get("vpn_server")) for p in cfg["profiles"]),
+                       cfg.get("vpn_source"), cfg.get("vpn_server"), id(cfg.get("servers")),
+                       tuple(cfg.get("_switched", {}).items()), id(cfg.get("vpn_backups")),
+                       bool(cfg.get("ss_key")), cfg.get("server_mode"), bool(cfg.get("server_link")))
+        if getattr(self, "_overlap_sig", None) != overlap_sig:
+            self._overlap_sig = overlap_sig
+            hits = conflicts.find(cfg)
+            self._overridden = {h.other: h.entry for h in reversed(hits)}
+            self.overlap_button.setVisible(bool(hits))
+            self.overlap_button.setText(tr("Overlaps · {n}", n=len(hits)))
+            self.overlap_button.setToolTip(tr("Show which rules take priority"))
         s, level, problems = self.engine.snapshot()
 
         self.ring.set_level(level if core.has_server(cfg) else "unknown",
                             busy=s["checking"] or (s["tunnel"] and s["exit_ok"] is None))
         self.h_title.setText(headline(cfg, level, problems))
-        if s["exit_ok"]:
+        if s["exit_ok"] and s["tunnel"] and cfg.get("server_enabled", True):
             self.h_flag.setPixmap(flag_pixmap(s["exit_loc"]))
             self.h_flag.show()
             self.h_line.setText(f"{s['exit_ip']}  ·  {country_name(s['exit_loc'])}")
         else:
             self.h_flag.hide()
-            self.h_line.setText(tr("expected exit: {ip}", ip=self.engine.ip) if self.engine.ip else "")
+            last = s.get("last_exit")
+            if last:
+                self.h_line.setText(tr("Last verified IP · {ip}", ip=last[0]))
+            else:
+                self.h_line.setText(tr("expected exit: {ip}", ip=self.engine.ip) if self.engine.ip else "")
         sub = []
         if s["tunnel"] and cfg.get("server_enabled", True):
             ping = s.get("server_ping")
@@ -831,15 +1041,27 @@ class MainWindow(FramelessWindow):
             sub.append(tr("tunnel up {ago}", ago=ago(s["since"])))
         if s["checking"]:
             sub.append(tr("checking…"))
-        elif s["exit_at"]:
+        if s.get("last_exit"):
+            sub.append(tr("Verified at {time}", time=exit_stamp(s["last_exit"][2])))
+        elif not s["checking"] and s["exit_at"]:
             sub.append(tr("checked {ago}", ago=ago(s["exit_at"])))
         setup = not core.has_server(cfg)
+        mode = cfg.get("overview_mode", "auto")
+        dual = mode == "both" or (mode != "vpn" and not setup)
+        if self._dual != dual:
+            self._dual = dual
+            self.personal.setVisible(dual)
+            self.network.setVisible(not dual)
+            self.tools.setCurrentIndex(1 if dual else 0)
         enabled = cfg.get("server_enabled", True)
         link = cfg.get("server_mode") == "link"
         if setup:
             idle = tr("Sites of «through your server» profiles go through it. The VPN works without it.")
         elif not enabled:
-            idle = tr("Sites of «through your server» profiles go direct until you connect it again.")
+            if s["route"]["status"] == "running" and (cfg.get("ss_key") or core.link_server(cfg)):
+                idle = tr("The personal server route is blocked while disconnected.")
+            else:
+                idle = tr("Sites of «through your server» profiles go direct until you connect it again.")
         else:
             idle = tr("tunnel is down")
         self.h_sub.setText("  ·  ".join(sub) or idle)
@@ -898,9 +1120,22 @@ class MainWindow(FramelessWindow):
                                "ok" if up else "down")
         self.route.update_from(cfg, s["route"], s["vpn"], s.get("vpn_ping"))
 
+        if getattr(self, "_node_source", None) is not cfg.get("servers") or not hasattr(self, "_node_names"):
+            self._node_source = cfg.get("servers")
+            self._node_names = {x["id"]: servers.display_name(x["name"]) for x in self._node_source or []}
+        if self.stack.currentWidget() == self.pages["overview"]:
+            if not self._dual:
+                self.network.update_from(s, self._node_names)
+            self.checker.refresh((overlap_sig, cfg.get("route_default"), cfg.get("require_vpn"),
+                                  cfg.get("server_enabled"), cfg.get("server"), self.engine.ip, s["vpn"],
+                                  s["route"].get("vpn"), self.engine.list_revision,
+                                  tuple(p["name"] for p in cfg["profiles"])))
+            count = sum(bool(p["enabled"]) for p in cfg["profiles"])
+            route = next((tr(t) for k, t in TARGET_TITLES if k == cfg["route_default"]), "—")
+            self.subtitle.setText(tr("Active profiles · {n}    /    Default route · {route}", n=count, route=route))
         for p in cfg["profiles"]:
             if p["id"] in self.rows:
-                self.rows[p["id"]].update_from(p, s["apps"], problems)
+                self.rows[p["id"]].update_from(p, s["apps"], problems, s.get("active", {}).get(p["id"]), self._node_names)
         note = tr("A profile that is on sends its sites and programs where it says.")
         if any(a["method"] == "claude_code" for p in cfg["profiles"] for a in p["apps"]):
             note += " " + tr("Claude Code picks the change up in new sessions.")
@@ -1083,7 +1318,61 @@ def install_excepthook() -> None:
     sys.excepthook = hook
 
 
+def _self_test() -> int:
+    """Smoke test the frozen Qt bundle without contacting an installed instance or starting the engine."""
+    import copy
+
+    from xmeltunnel.ui.connections_dialog import ConnectionsDialog
+    from xmeltunnel.ui.inspection import NetworkMonitor
+    from xmeltunnel.ui.overlaps import OverlapsDialog
+    from xmeltunnel.ui.servers_dialog import ServersDialog
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    app = QApplication([sys.argv[0]])
+    app.setStyle("Fusion")
+    cfg = copy.deepcopy(core.DEFAULTS)
+    cfg.update(ping_auto=False, vpn_source="servers", profiles=[profiles.normalize(profiles.preset("discord"))])
+    cfg["profiles"][0]["enabled"] = True
+    cfg["profiles"].append(profiles.normalize(dict(cfg["profiles"][0], id="direct", target="direct")))
+    engine = core.Engine(cfg)
+    apply_theme(cfg)
+    window = MainWindow(engine)
+    editor = ProfileDialog(window, engine, cfg["profiles"][0])
+    picker = ServersDialog(window, engine)
+    monitor = NetworkMonitor(window, engine)
+    overlap = OverlapsDialog(window, cfg, conflicts.find(cfg))
+    live = ConnectionsDialog(window, engine)
+    live.take([{"id": "test", "chains": ["vpn"], "metadata": {"host": "example.invalid"}}])
+    live.tree.expandAll()
+    valid = (editor.target.currentData() == "vpn" and live.tree.topLevelItemCount() == 1
+             and not window.grab().isNull() and not app_icon().isNull())
+    live.take([])
+    valid = valid and live.tree.topLevelItemCount() == 0 and bool(editor.overlaps)
+    valid = valid and not monitor.grab().isNull() and not overlap.grab().isNull()
+    from xmeltunnel import route_preview
+
+    query = route_preview.Query.parse("Discord.exe", "discord.com")
+    prediction = route_preview.predict(cfg, query, "")
+    valid = valid and prediction.first.target == "direct" and not window.network.isHidden()
+    from xmeltunnel.ui.backups import BackupsDialog
+
+    cfg.update(vpn_server="a", vpn_backups={"a": ["b"]},
+               servers=[{"id": s, "name": s, "protocol": "http"} for s in ("a", "b")])
+    backups = BackupsDialog(window, engine)
+    valid = valid and backups.first.currentData() == "b" and not backups.grab().isNull()
+    from xmeltunnel.ui.events import EventsDialog
+
+    engine.journal.record("switch", "vpn", "a", "a", "b")
+    events = EventsDialog(window, engine)
+    valid = valid and events.table.rowCount() == 1 and not events.grab().isNull()
+    for dialog in (live, picker, editor, monitor, overlap, backups, events):
+        dialog.reject()
+    return 0 if valid else 1
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        return _self_test()
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     if "--uninstall" not in sys.argv:
         apply_ui_scale()
@@ -1145,8 +1434,13 @@ def main() -> int:
     server.newConnection.connect(lambda: (server.nextPendingConnection(), win.show_window()))
 
     timer = QTimer(interval=1000)
-    timer.timeout.connect(lambda: (tray.update(), win.refresh() if win.isVisible() or
-                                   engine.state["update"]["status"] == "ready" else None))
+    def tick():
+        engine.ui_heartbeat = time.monotonic()
+        tray.update()
+        if (win.isVisible() and not win.isMinimized()) or engine.state["update"]["status"] == "ready":
+            win.refresh()
+
+    timer.timeout.connect(tick)
     timer.start()
     tray.update()
     hidden = "--hidden" in sys.argv or (engine.cfg["start_minimized"] and updater.RESTART_FLAG not in sys.argv)
@@ -1154,4 +1448,8 @@ def main() -> int:
         win.show_window()
     if engine.cfg.get("_first_run"):
         QTimer.singleShot(400, win.welcome)
-    return app.exec()
+    result = app.exec()
+    if engine._journal_thread:
+        engine.journal.close()
+        engine._journal_thread.join(timeout=1)
+    return result

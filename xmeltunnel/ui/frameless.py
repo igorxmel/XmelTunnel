@@ -220,6 +220,10 @@ class FramelessWindow(QWidget):
         if not self._native or kind != b"windows_generic_MSG":
             return False, 0
         msg = wintypes.MSG.from_address(int(message))
+        if msg.message == 0x0218 and msg.wParam in (7, 18):  # WM_POWERBROADCAST, resume
+            callback = getattr(self, "on_resume", None)
+            if callback:
+                callback()
         if msg.message == WM_GETMINMAXINFO:
             r = self.devicePixelRatioF()
             lim = _MinMaxInfo.from_address(msg.lParam)

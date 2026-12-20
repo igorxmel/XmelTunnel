@@ -270,8 +270,8 @@ def doh_works(value: str, proxy: str | None = None, timeout: float = 4) -> bool:
 
 
 def parse_list(lines: list[str]) -> dict:
-    """Lines -> {"procs", "folders", "domains", "cidrs", "lists", "bad"}. '#' starts a comment."""
-    out = {"procs": [], "folders": [], "domains": [], "cidrs": [], "lists": [], "bad": []}
+    """Lines -> {"procs", "paths", "folders", "domains", "cidrs", "lists", "bad"}. '#' starts a comment."""
+    out = {"procs": [], "paths": [], "folders": [], "domains": [], "cidrs": [], "lists": [], "bad": []}
     for raw in lines:
         item = raw.split("#", 1)[0].strip()
         if not item:
@@ -281,8 +281,11 @@ def parse_list(lines: list[str]) -> dict:
             (out["lists"] if lid in LISTS else out["bad"]).append(lid if lid in LISTS else item)
             continue
         if "\\" in item or "%" in item or re.match(r"^[a-zA-Z]:/", item):
-            path = os.path.expandvars(item).replace("/", "\\").rstrip("\\") + "\\"
-            out["folders"].append(path)
+            path = os.path.expandvars(item).replace("/", "\\")
+            if path.lower().endswith(".exe"):
+                out["paths"].append(path)
+            else:
+                out["folders"].append(path.rstrip("\\") + "\\")
         elif item.lower().endswith(".exe"):
             out["procs"].append(item)
         else:
@@ -309,6 +312,8 @@ def _rules(parsed: dict, outbound: str, ready: dict | None = None) -> list[dict]
     """Route rules of one target. outbound «block» means the connection is refused."""
     then = {"action": "reject"} if outbound == "block" else {"outbound": outbound}
     rules = []
+    if parsed["paths"]:
+        rules.append({"process_path_regex": ["(?i)^" + re.escape(p) + "$" for p in parsed["paths"]], **then})
     if parsed["folders"]:
         rules.append({"process_path_regex": ["(?i)^" + re.escape(p) for p in parsed["folders"]], **then})
     if parsed["procs"]:
@@ -324,6 +329,7 @@ def _rules(parsed: dict, outbound: str, ready: dict | None = None) -> list[dict]
 
 
 URLTEST_URL = "http://cp.cloudflare.com/generate_204"
+LIVE_URL = "https://cp.cloudflare.com/generate_204"
 
 
 def chosen_servers(cfg: dict) -> list[dict]:
@@ -331,7 +337,9 @@ def chosen_servers(cfg: dict) -> list[dict]:
     servers = cfg.get("servers") or []
     pick = cfg.get("vpn_server") or "auto"
     if not pick.startswith("auto"):
-        return [s for s in servers if s["id"] == pick][:1]
+        candidates = [pick, *backup_ids(cfg, pick)]
+        nodes = {s["id"]: s for s in servers}
+        return [nodes[sid] for sid in candidates if sid in nodes][:1]
     country = pick.split(":", 1)[1] if ":" in pick else ""
     checks = cfg.get("server_checks") or {}
     pool = [s for s in servers if not country or (checks.get(s["id"], {}).get("exit_loc") or s.get("country")) == country]
@@ -339,21 +347,119 @@ def chosen_servers(cfg: dict) -> list[dict]:
     return working or pool  # nothing checked yet: let sing-box test them all
 
 
+FIXED_TARGETS = ("block", "direct", "server")
+
+
+def profile_priority(profile: dict) -> int:
+    """Stable order of matching TUN profiles. Equal priorities retain the user's order."""
+    if profile["target"] == "vpn":
+        return 3 if profile.get("vpn_server") else 4
+    return FIXED_TARGETS.index(profile["target"])
+
+
+def pinned_profiles(cfg: dict) -> list[dict]:
+    return [p for p in cfg.get("profiles", []) if p.get("enabled") and p.get("target") == "vpn"
+            and p.get("vpn_server")]
+
+
+def backup_ids(cfg, primary):
+    """Only explicit, ordered alternatives. Never expand a group into the subscription pool."""
+    mapping = cfg.get("vpn_backups")
+    ids = mapping.get(primary) if isinstance(mapping, dict) else None
+    if not isinstance(ids, list) or not primary or primary.startswith("auto"):
+        return ()
+    return tuple(dict.fromkeys(sid for sid in ids if isinstance(sid, str) and sid and sid != primary))[:2]
+
+
+def backup_groups(cfg):
+    """primary id -> (sing-box selector, ordered available endpoints) for routes actually in use."""
+    if cfg.get("vpn_source") != "servers" or not cfg.get("vpn_backups"):
+        return {}
+    pick = cfg.get("vpn_server") or "auto"
+    primaries = dict.fromkeys([pick, *(p["vpn_server"] for p in pinned_profiles(cfg))])
+    present = {s["id"] for s in cfg.get("servers") or []}
+    groups = {}
+    for primary in primaries:
+        backups = backup_ids(cfg, primary)
+        if not backups:
+            continue
+        members = tuple(s for s in (primary, *backups) if s in present)
+        if members and members != (primary,):
+            groups[primary] = ("vpn" if primary == pick else "pin-" + primary, members)
+    return groups
+
+
+def effective_server(cfg, primary, available):
+    if cfg.get("vpn_source") != "servers" or not primary or primary.startswith("auto"):
+        return primary
+    selected = (cfg.get("_switched") or {}).get(primary)
+    reserves = backup_ids(cfg, primary)
+    if selected and selected in reserves and selected in available:
+        return selected
+    if primary in available:
+        return primary
+    return next((sid for sid in reserves if sid in available), primary)
+
+
+def connection_path(conn: dict) -> str:
+    chain = conn.get("chains") or []
+    if "server" in chain:
+        return "server"
+    if "vpn" in chain or any(tag.startswith(("srv-", "pin-")) for tag in chain):
+        return "vpn"
+    return chain[0] if chain else "?"
+
+
+def connection_server(conn: dict, cfg: dict) -> str:
+    if connection_path(conn) != "vpn":
+        return ""
+    tag = next((t for t in conn.get("chains") or [] if t.startswith("srv-")), "")
+    pick = cfg.get("vpn_server") or "auto"
+    if tag:
+        return tag[4:]
+    return pick if cfg.get("vpn_source") == "servers" and not pick.startswith("auto") else ""
+
+
 def vpn_outbounds(cfg: dict, phys: str | None, adapter: str | None = None) -> list[dict]:
     """Outbounds for the built-in VPN client: one server tagged «vpn», or urltest picking the fastest."""
     if cfg.get("vpn_source") != "servers":
         return []
     chosen = chosen_servers(cfg)
-    if not chosen:
-        return []
     # «through my VPN client»: a friend whose access to your server is blocked reaches it over their own VPN
     via = adapter if cfg.get("servers_via_adapter") and adapter else phys
     dial = {"bind_interface": via} if via else {}
-    if len(chosen) == 1 and not (cfg.get("vpn_server") or "auto").startswith("auto"):
-        return [dict(chosen[0]["outbound"], tag="vpn", **dial)]
-    out = [dict(s["outbound"], tag=f"srv-{s['id']}", **dial) for s in chosen[:200]]
-    out.append({"type": "urltest", "tag": "vpn", "outbounds": [o["tag"] for o in out], "url": URLTEST_URL,
-                "interval": "5m", "tolerance": 50})
+    # Each endpoint is created once. Pins never enlarge the automatic selection pool.
+    servers = {s["id"]: s for s in cfg.get("servers") or []}
+    pool = list(dict.fromkeys(s["id"] for s in chosen))[:200]
+    manual = not (cfg.get("vpn_server") or "auto").startswith("auto")
+    groups = backup_groups(cfg)
+    if groups:
+        # Keep each raw endpoint unique, including WireGuard. Selectors never refer to other selectors.
+        ids = dict.fromkeys(pool + [p["vpn_server"] for p in pinned_profiles(cfg)])
+        for _, members in groups.values():
+            ids.update(dict.fromkeys(members))
+        out = [dict(servers[sid]["outbound"], tag="srv-" + sid, **dial) for sid in ids if sid in servers]
+        if pool and not manual:
+            out.append({"type": "urltest", "tag": "vpn", "outbounds": ["srv-" + sid for sid in pool],
+                        "url": URLTEST_URL, "interval": "5m", "tolerance": 50})
+        elif pool and cfg.get("vpn_server") not in groups:
+            groups[cfg["vpn_server"]] = ("vpn", tuple(pool))
+        for tag, members in groups.values():
+            tags = ["srv-" + sid for sid in members]
+            out.append({"type": "selector", "tag": tag, "outbounds": tags, "default": tags[0],
+                        "interrupt_exist_connections": False})
+        return out
+    if manual and pool:
+        out = [dict(servers[pool[0]]["outbound"], tag="vpn", **dial)]
+    elif pool:
+        out = [dict(servers[sid]["outbound"], tag="srv-" + sid, **dial) for sid in pool]
+        out.append({"type": "urltest", "tag": "vpn", "outbounds": [o["tag"] for o in out], "url": URLTEST_URL,
+                    "interval": "5m", "tolerance": 50})
+    else:
+        out = []
+    for sid in dict.fromkeys(p["vpn_server"] for p in pinned_profiles(cfg)):
+        if sid in servers and sid not in pool:
+            out.append(dict(servers[sid]["outbound"], tag="srv-" + sid, **dial))
     return out
 
 
@@ -393,17 +499,22 @@ def build_config(cfg: dict, server_ip: str, phys: str, vpn: str | None, ready: d
     link = _server_link(cfg)
     has_server = bool(link) or (bool(cfg.get("ss_key")) and bool(server_ip))
     builtin = vpn_outbounds(cfg, phys, vpn)  # servers of XmelTunnel's own VPN client, if that is the source
-    if builtin:
+    has_main = any(o["tag"] == "vpn" for o in builtin)
+    if cfg.get("vpn_source") == "servers":
+        vpn = None  # never silently substitute an external adapter for a missing server
+    if has_main:
         vpn = vpn or "builtin"  # the VPN path exists even without a VPN client's adapter
-    to_server = "vpn" if cfg["require_vpn"] and vpn else "direct"  # how sing-box itself reaches the server
+    to_server = "vpn" if cfg["require_vpn"] else "direct"
+    server_blocked = not cfg.get("server_enabled", True) or (cfg["require_vpn"] and not vpn)
     outbounds = [{"type": "direct", "tag": "direct", "bind_interface": phys}]
-    if builtin:
-        outbounds += builtin
-    elif vpn:
+    outbounds += builtin
+    if vpn and not has_main:
         outbounds.append({"type": "direct", "tag": "vpn", "bind_interface": vpn})
-    else:
+    elif not has_main:
         outbounds.append({"type": "block", "tag": "vpn"})  # never leak listed sites around the VPN
-    if link:
+    if server_blocked:
+        outbounds.append({"type": "block", "tag": "server"})
+    elif link:
         outbounds.append(dict(link["outbound"], tag="server",
                               **({"detour": "vpn"} if to_server == "vpn" and builtin else
                                  {"bind_interface": vpn if to_server == "vpn" else phys})))
@@ -436,8 +547,23 @@ def build_config(cfg: dict, server_ip: str, phys: str, vpn: str | None, ready: d
     # Without the Shadowsocks part, server profiles keep working for sites through the PAC file
     # (their traffic reaches 127.0.0.1, not this adapter), so they get no rules here.
     # «block» first: an ad domain stays blocked even if a wider list sends its site through the VPN
-    rules += (_rules(via_blk, "block", ready) + _rules(via_dir, "direct", ready)
-              + (_rules(via_srv, "server", ready) if has_server else []) + _rules(via_vpn, "vpn", ready))
+    fixed = {"block": via_blk, "direct": via_dir}
+    if has_server:
+        fixed["server"] = via_srv
+    for target in FIXED_TARGETS:
+        if target in fixed:
+            rules += _rules(fixed[target], target, ready)
+    # Within VPN, explicit pins precede general VPN rules. A missing pin fails closed.
+    available = {o["tag"] for o in builtin}
+    for p in pinned_profiles(cfg):
+        sid = p["vpn_server"]
+        tag = "vpn" if sid == cfg.get("vpn_server") else "srv-" + sid
+        if "pin-" + sid in available:
+            tag = "pin-" + sid
+        rules += _rules(parse_list(p["entries"]), tag if tag in available else "block", ready)
+    general = [line for p in cfg["profiles"] if p.get("enabled") and p.get("target") == "vpn"
+               and not p.get("vpn_server") for line in p["entries"]]
+    rules += _rules(parse_list(general), "vpn", ready)
 
     # FakeIP for whatever may leave through the VPN or your server: apps get a placeholder address, and the
     # outbound receives the site's NAME, not an IP we resolved here. Servers route by names (some send
@@ -466,7 +592,8 @@ def build_config(cfg: dict, server_ip: str, phys: str, vpn: str | None, ready: d
         local,
         # listed sites are resolved on the far side, so the answer fits the exit
         {"type": "udp", "tag": "dns-remote", "server": plain_dns(cfg.get("dns_remote") or "cloudflare"),
-         "detour": "vpn" if vpn else ("server" if has_server else "direct")},
+         "detour": default if default in ("vpn", "server") else
+                    ("vpn" if vpn else ("server" if has_server else "direct"))},
         # IPv4 only: an IPv6 range would fall into fc00::/7, which counts as a private address
         {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"},
     ]
@@ -489,7 +616,7 @@ def build_config(cfg: dict, server_ip: str, phys: str, vpn: str | None, ready: d
 
 def has_items(lines: list[str]) -> bool:
     p = parse_list(lines)
-    return any(p[k] for k in ("procs", "folders", "domains", "cidrs", "lists"))
+    return any(p[k] for k in ("procs", "paths", "folders", "domains", "cidrs", "lists"))
 
 
 def problems(cfg: dict, vpn: str | None) -> list[str]:
@@ -497,18 +624,20 @@ def problems(cfg: dict, vpn: str | None) -> list[str]:
     default = cfg.get("route_default") or "direct"
     lists = lists_by_target(cfg)
     srv = parse_list(lists["server"])
-    wants_vpn = has_items(lists["vpn"]) or default == "vpn"
+    wants_vpn = default == "vpn" or any(
+        p.get("enabled") and p.get("target") == "vpn" and not p.get("vpn_server") and has_items(p["entries"])
+        for p in cfg["profiles"])
     # server sites alone work through the PAC file; programs, folders and subnets need Shadowsocks
-    wants_server = bool(srv["procs"] or srv["folders"] or srv["cidrs"] or srv["lists"]) or default == "server"
+    wants_server = bool(srv["procs"] or srv["paths"] or srv["folders"] or srv["cidrs"] or srv["lists"]) or default == "server"
     out = []
     if cfg.get("vpn_source") == "servers":
-        if wants_vpn and not chosen_servers(cfg):
+        if (wants_vpn or (cfg["require_vpn"] and wants_server and cfg.get("server_enabled", True))) and not chosen_servers(cfg):
             out.append("noservers")
         if cfg.get("servers_via_adapter") and not vpn:
             out.append("novpn")
-    elif not vpn and (wants_vpn or (cfg["require_vpn"] and wants_server)):
+    elif not vpn and (wants_vpn or (cfg["require_vpn"] and wants_server and cfg.get("server_enabled", True))):
         out.append("novpn")
-    if wants_server and not cfg.get("ss_key") and not _server_link(cfg):
+    if wants_server and cfg.get("server_enabled", True) and not cfg.get("ss_key") and not _server_link(cfg):
         out.append("noserver")
     return out
 
@@ -858,9 +987,12 @@ def helper_main(argv: list[str]) -> int:
     started = psutil.Process().create_time()
     _write_state(data, status="starting", helper=os.getpid(), started=started)
 
-    for p in psutil.process_iter(["name", "exe"]):  # a sing-box left from a killed run
+    from xmeltunnel.processes import quick_list
+
+    for pid, _ in quick_list({"sing-box.exe"}):  # a sing-box left from a killed run
         try:
-            if (p.info["name"] or "").lower() == "sing-box.exe" and (p.info["exe"] or "").lower() == exe.lower():
+            p = psutil.Process(pid)
+            if p.name().lower() == "sing-box.exe" and os.path.normcase(p.exe()) == os.path.normcase(exe):
                 p.kill()
         except (psutil.Error, OSError):
             pass
@@ -937,10 +1069,20 @@ def measure_latency(port: int) -> int:
     proxy = f"http://127.0.0.1:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy}))
     started = time.monotonic()
-    with opener.open("https://cp.cloudflare.com/generate_204", timeout=4) as response:
+    with opener.open(LIVE_URL, timeout=4) as response:
         if response.status != 204:
             raise OSError("latency probe did not return HTTP 204")
     return round((time.monotonic() - started) * 1000)
+
+
+def parse_exit_trace(body: str) -> tuple[str, str]:
+    """Accept only a real trace response, including a valid exit address and country."""
+    fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+    ip = str(ipaddress.ip_address(fields.get("ip", "")))
+    loc = fields.get("loc", "").upper()
+    if not re.fullmatch(r"[A-Z]{2}", loc):
+        raise ValueError("Invalid exit country")
+    return ip, loc
 
 
 def check_path(name: str, timeout: int = 15) -> tuple[str, str]:
@@ -949,8 +1091,7 @@ def check_path(name: str, timeout: int = 15) -> tuple[str, str]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"https": proxy, "http": proxy}))
     with opener.open("https://www.cloudflare.com/cdn-cgi/trace", timeout=timeout) as r:
         body = r.read(4096).decode("ascii", "replace")
-    kv = dict(ln.split("=", 1) for ln in body.splitlines() if "=" in ln)
-    return kv.get("ip", "?"), kv.get("loc", "?")
+    return parse_exit_trace(body)
 
 
 def last_log_error(data: str) -> str:

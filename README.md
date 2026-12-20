@@ -35,7 +35,39 @@ XmelTunnel works the other way around: you write **profiles** (what goes where),
   Netherlands. The fastest server can be picked automatically, also within one country.
 - **Profiles for the whole PC.** A profile holds sites (with subdomains), programs (`Discord.exe`), folders
   (every program inside, handy for games), subnets and ready-made lists. Programs and folders are more reliable than sites:
-  all their traffic goes, voice and game UDP included. Presets cover AI tools, often blocked sites and more.
+  all their traffic goes, voice and game UDP included. Expand a profile to see active apps and their routes.
+- **Simultaneous VPN servers.** In the built-in client choose Add profile → Through the VPN → VPN server.
+  You can use different servers from one subscription for Discord and YouTube, subject to your provider's limits.
+  After block, direct and personal server rules, pinned VPN profiles take priority in list order over general
+  VPN rules. If a pinned server and all its configured backups disappear, the rule rejects traffic
+  while TUN is running.
+- **Backup servers.** Click the VPN server name, select a row and open Backups. Choose up to two
+  alternatives per primary. Profiles pinned to the same primary share its choices. Automatic selection
+  keeps its own pool. After three failed HTTPS probes, new connections use the first responding backup.
+  Returning to the primary requires a minute on the backup and two successful probes. Existing
+  connections stay on the original path until they close.
+- **Check backups.** Click Check backups in the Backups window to measure the selected group over HTTPS
+  before saving. This leaves your live routing and automatic selection unchanged.
+- **Network events.** Open Network events from Log or Network monitor. Select a row to see an explanation
+  and a suggested check. The last 150 entries are kept locally. Server and profile labels come from
+  current settings. The history omits subscription links and browsing destinations. Clear history
+  removes only these events.
+- **Recovery after sleep or network changes.** Enabled under Settings → App. Once the network settles,
+  the client checks active routes and updates adapter bindings if needed. If the helper has stopped
+  and launching without a prompt is disabled, click Retry to approve the restart.
+- **Adaptive overview.** The automatic layout puts a live network summary next to the VPN unless
+  you have configured a personal server. You can also save either layout manually. Narrow windows scroll.
+- **Route check.** Go to Overview → Check route, or select a row in Connections and click Check route. Enter a program name or full executable path,
+  a site or IP, or both a program and a destination. Compare the TUN forecast with observed connections.
+  Show connections carries both filters over. The check uses downloaded rule sets locally without DNS
+  requests. Check IP rules separately using the destination address. Missing lists are flagged.
+  Apps using PAC may still connect through your personal server.
+- **Overlapping profiles.** Open Overlaps on the Overview page to see which explicit TUN rule wins.
+  The editor checks drafts before saving. Checks include repeated list names and exclude downloaded
+  list contents and PAC rules.
+- **Network monitor.** Select a route to see five minutes of latency samples. Use Show connections
+  for the programs and sites using that route. Speeds reflect current traffic. Additional HTTPS probes
+  only run while the monitor is open and only for assigned or observed nodes.
 - **Your server.** Over an SSH key (a tiny proxy, ~3 MB of RAM, is installed on it) or by a share link.
   No open ports: the proxy listens on `127.0.0.1` only and is reachable only through SSH.
 - **Share with friends.** "Share…" gives a friend a personal link to your server: their own port and key,
@@ -92,7 +124,7 @@ through the Windows Task Scheduler.
 ## How to tell it really works
 
 - The "Your server" and "VPN" rings are green.
-- Under "Paths", each path shows its own exit address and country: "Direct" is your normal connection,
+- Under "Status and paths", each path shows its own exit address and country: "Direct" is your normal connection,
   "VPN" the VPN server's country, "Server" your server.
 - In a browser, `https://www.cloudflare.com/cdn-cgi/trace` shows the address of the path that site takes by
   your profiles.

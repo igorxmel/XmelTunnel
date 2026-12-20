@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ipaddress
 import ntpath
-import re
 import time
 
 from PyQt6.QtCore import QFileInfo, Qt, QTimer
@@ -14,8 +13,10 @@ from PyQt6.QtGui import QColor, QCursor, QIcon
 from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QFileIconProvider, QHBoxLayout, QHeaderView, QLabel,
                              QLineEdit, QMenu, QPushButton, QSizePolicy, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
-from xmeltunnel import core, routing
-from xmeltunnel.i18n import tr
+from xmeltunnel import activity, conflicts, core, route_preview, routing, servers
+from xmeltunnel.activity import program_of, site_of
+from xmeltunnel.routing import connection_path as path_of
+from xmeltunnel.i18n import language, tr
 from xmeltunnel.sharing import fmt_bytes
 from xmeltunnel.ui import theme
 from xmeltunnel.ui.dialogs import TARGET_SHORT, run_bg
@@ -26,24 +27,6 @@ C_NAME, C_PROTO, C_PATH, C_WHY, C_TRAFFIC, C_SPEED = range(len(COLS))
 SECOND_LEVEL = {"co", "com", "net", "org", "gov", "edu", "ac", "msk", "spb"}
 PORTS = {80: "http", 443: "https", 53: "dns", 853: "dot", 3478: "stun", 5222: "xmpp", 993: "imaps", 22: "ssh"}
 SYSTEM = "~system"  # connections whose program sing-box could not find
-
-
-def path_of(conn: dict) -> str:
-    """direct, vpn or server: the outbound a connection left by."""
-    chain = conn.get("chains") or []
-    first = chain[0] if chain else ""
-    if first.startswith("srv-") or "vpn" in chain:
-        return "vpn"
-    return first if first in ("direct", "server") else (first or "?")
-
-
-def site_of(conn: dict) -> str:
-    m = conn.get("metadata") or {}
-    return (m.get("host") or m.get("destinationIP") or "").rstrip(".").lower()
-
-
-def program_of(conn: dict) -> str:
-    return ntpath.basename((conn.get("metadata") or {}).get("processPath") or "")
 
 
 def protocol_of(conn: dict) -> str:
@@ -84,25 +67,9 @@ def why_of(conn: dict, cfg: dict) -> str:
         return tr("XmelTunnel's own check")
     if "ip_is_private" in rule:
         return tr("Local network")
-    path = path_of(conn)
-    enabled = [p for p in cfg.get("profiles") or [] if p.get("enabled") and p.get("target") == path]
-    tags = re.findall(r"geo(?:site|ip)-[\w-]+", rule)
-    if tags:
-        lids = [lid for lid in routing.LISTS if any(t for t, _ in routing.list_rule_sets(lid) if t in tags)]
-        for p in enabled:
-            if set(routing.parse_list(p["entries"])["lists"]) & set(lids):
-                return p["name"]
-        return ", ".join(tr(routing.LISTS[lid]["title"]) for lid in lids) or rule
-    host, prog = site_of(conn), program_of(conn).lower()
-    proc_path = ((conn.get("metadata") or {}).get("processPath") or "").lower()
-    for p in enabled:
-        parsed = routing.parse_list(p["entries"])
-        if any(host == d or host.endswith("." + d) for d in parsed["domains"]) \
-                or prog in (x.lower() for x in parsed["procs"]) \
-                or any(proc_path.startswith(f.lower()) for f in parsed["folders"]):
-            return p["name"]
-        if is_ip(host) and any(ipaddress.ip_address(host) in ipaddress.ip_network(c) for c in parsed["cidrs"]):
-            return p["name"]
+    profile = activity.matching_profile(conn, cfg)
+    if profile:
+        return profile["name"]
     return rule
 
 
@@ -124,8 +91,10 @@ class Item(QTreeWidgetItem):
         self.keys: dict[int, object] = {}
 
     def __lt__(self, other):  # noqa: D105
-        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
-        a, b = self.keys.get(col, self.text(col).lower()), getattr(other, "keys", {}).get(col, other.text(col).lower())
+        tree = self.treeWidget()
+        col = tree.sortColumn() if tree else 0
+        a = self.keys[col] if col in self.keys else self.text(col).lower()
+        b = other.keys[col] if col in other.keys else other.text(col).lower()
         try:
             return a < b
         except TypeError:
@@ -133,10 +102,11 @@ class Item(QTreeWidgetItem):
 
 
 class ConnectionsDialog(FramelessDialog):
-    def __init__(self, parent, engine: core.Engine):
+    def __init__(self, parent, engine: core.Engine, select="", title="", query=None):
         super().__init__(parent, tr("Connections"))
         self.engine = engine
         self.win = parent
+        self.route_query = None
         self.setMinimumSize(920, 560)
         self.resize(1180, 720)
         self._prev: dict[str, tuple[float, int, int]] = {}  # id -> (when, up, down): for the speed
@@ -144,9 +114,14 @@ class ConnectionsDialog(FramelessDialog):
         self._conns: list[dict] = []
         self._groups: dict[str, Item] = {}
         self._rows: dict[str, Item] = {}
+        self._details = {}
+        self._rules = None
+        self._members = {}
+        self._server_source = None
+        self._endpoints = {}
         self._icons: dict[str, QIcon] = {}
         self._icon_provider = QFileIconProvider()
-        self._busy = False
+        self._sample = None
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(24, 16, 24, 16)
         lay.setSpacing(10)
@@ -154,6 +129,27 @@ class ConnectionsDialog(FramelessDialog):
                          "and add it to a profile."), objectName="note")
         note.setWordWrap(True)
         lay.addWidget(note)
+        self.query = query
+        if query:
+            row = QHBoxLayout()
+            value = "  +  ".join(s for s in (query.program, query.host) if s)
+            match = QLabel()
+            match.setTextFormat(Qt.TextFormat.PlainText)
+            match.setText(value)
+            match.setToolTip(value)
+            match.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            row.addWidget(match, 1)
+            clear = QPushButton(tr("Clear route filter"), objectName="small")
+
+            def clear_query():
+                self.query = None
+                match.hide()
+                clear.hide()
+                self.fill()
+
+            clear.clicked.connect(clear_query)
+            row.addWidget(clear)
+            lay.addLayout(row)
 
         flt = QHBoxLayout()
         flt.setSpacing(8)
@@ -163,9 +159,12 @@ class ConnectionsDialog(FramelessDialog):
         flt.addWidget(self.search, 2)
         self.path = QComboBox()
         self.path.addItem(tr("All paths"), "")
-        for key, title in TARGET_SHORT:
+        for key, label in TARGET_SHORT:
             if key != "block":  # refused connections never show up here
-                self.path.addItem(tr(title), key)
+                self.path.addItem(tr(label), key)
+        if select.startswith("srv:"):
+            self.path.addItem("VPN · " + title, select)
+        self.path.setCurrentIndex(max(0, self.path.findData(select)))
         self.path.currentIndexChanged.connect(self.fill)
         flt.addWidget(self.path, 1)
         b_open = QPushButton(tr("Expand all"), objectName="small")
@@ -191,12 +190,13 @@ class ConnectionsDialog(FramelessDialog):
         h.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         h.setStretchLastSection(False)
         h.setSectionResizeMode(C_NAME, QHeaderView.ResizeMode.Stretch)
-        for col, w in ((C_PROTO, 110), (C_PATH, 90), (C_WHY, 190), (C_TRAFFIC, 170), (C_SPEED, 190)):
+        for col, w in ((C_PROTO, 110), (C_PATH, 165), (C_WHY, 165), (C_TRAFFIC, 170), (C_SPEED, 190)):
             self.tree.setColumnWidth(col, w)
         self.tree.sortByColumn(C_SPEED, Qt.SortOrder.DescendingOrder)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tree.customContextMenuRequested.connect(lambda _: self.on_add())
+        self.tree.customContextMenuRequested.connect(self.context_menu)
         self.tree.itemSelectionChanged.connect(self.show_buttons)
+        self.tree.itemExpanded.connect(self.populate_group)
         lay.addWidget(self.tree, 1)
 
         self.status = QLabel(objectName="note")
@@ -207,13 +207,16 @@ class ConnectionsDialog(FramelessDialog):
         self.b_close_conn.clicked.connect(self.on_close_conn)
         row.addWidget(self.b_close_conn)
         row.addStretch()
+        self.b_route = QPushButton(tr("Check route"), objectName="small")
+        self.b_route.clicked.connect(self.on_route)
+        row.addWidget(self.b_route)
         self.b_add = QPushButton(tr("Add to a profile…"), objectName="primary")
         self.b_add.clicked.connect(self.on_add)
         row.addWidget(self.b_add)
         close = QPushButton(tr("Close"))
         close.clicked.connect(self.accept)
         row.addWidget(close)
-        for w in (self.b_close_conn, self.b_add, close):
+        for w in (self.b_close_conn, self.b_route, self.b_add, close):
             w.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         lay.addLayout(row)
 
@@ -226,19 +229,13 @@ class ConnectionsDialog(FramelessDialog):
     # --- data ---
 
     def poll(self) -> None:
-        if self._busy:
-            return
-        self._busy = True
+        sample = self.engine.connections()
+        if sample is not self._sample:
+            self._sample = sample
+            self.take(sample, getattr(self.engine, "_sampled_at", None) if sample else None)
 
-        def done(res):
-            self._busy = False
-            if isinstance(res, list):
-                self.take(res)
-
-        run_bg(self, self.engine.connections, done)
-
-    def take(self, conns: list[dict]) -> None:
-        now = time.monotonic()
+    def take(self, conns: list[dict], sampled_at: float | None = None) -> None:
+        now = sampled_at if sampled_at is not None else time.monotonic()
         speed, prev = {}, {}
         for c in conns:
             cid, up, down = c.get("id", ""), int(c.get("upload", 0)), int(c.get("download", 0))
@@ -253,10 +250,20 @@ class ConnectionsDialog(FramelessDialog):
     def visible(self) -> list[dict]:
         q = self.search.text().strip().lower()
         want = self.path.currentData()
-        return [c for c in self._conns if (not want or path_of(c) == want)
+
+        def matches(c):
+            if self.query and not self.query.accepts(c):
+                return False
+            if want and want.startswith("srv:"):
+                return routing.connection_server(c, self.engine.cfg) == want[4:]
+            return not want or path_of(c) == want
+
+        return [c for c in self._conns if matches(c)
                 and (not q or q in site_of(c) or q in program_of(c).lower())]
 
     def icon_for(self, path: str) -> QIcon:
+        if path.startswith(("\\\\", "//")):  # shell icon lookup on an unreachable network path may hang
+            return QIcon()
         if path not in self._icons:
             self._icons[path] = self._icon_provider.icon(QFileInfo(path)) if path else QIcon()
         return self._icons[path]
@@ -269,21 +276,47 @@ class ConnectionsDialog(FramelessDialog):
         groups: dict[str, list[dict]] = {}
         for c in rows:
             groups.setdefault(program_of(c).lower() or SYSTEM, []).append(c)
+        # A counter change does not change the route, program, site or reason.
+        rules = (cfg.get("vpn_source"), cfg.get("vpn_server"), language(), tuple(
+            (p["id"], p["name"], p["enabled"], p["target"], p.get("vpn_server"), tuple(p["entries"]))
+            for p in cfg["profiles"]))
+        if rules != self._rules or self._server_source is not cfg.get("servers"):
+            self._server_source = cfg.get("servers")
+            self._endpoints = {s["id"]: servers.display_name(s["name"]) for s in self._server_source or []}
+            self._rules = rules
+            self._details.clear()
+        details = {}
+        for c in rows:
+            cid = c["id"]
+            m = c.get("metadata") or {}
+            signature = (m.get("processPath"), m.get("host"), m.get("destinationIP"), m.get("destinationPort"),
+                         m.get("network"), c.get("rule"), tuple(c.get("chains") or []))
+            old = self._details.get(cid)
+            if old and old[0] == signature:
+                details[cid] = old
+            else:
+                details[cid] = (signature, why_of(c, cfg), path_of(c), routing.connection_server(c, cfg))
+        self._details, self._members = details, groups
+        self._names, self._colors = names, colors
         self.tree.setSortingEnabled(False)
         # drop what is gone; the rest is updated in place, so expanded programs and the selection stay
+        # A detached Qt parent owns its children. Detach stale rows before removing their parent.
+        owners = {c["id"]: key for key, group in groups.items() for c in group}
+        for cid, item in list(self._rows.items()):
+            parent = item.parent()
+            if cid not in owners or parent is not self._groups.get(owners[cid]):
+                del self._rows[cid]
+                if parent is not None:
+                    parent.removeChild(item)
         for key in [k for k in self._groups if k not in groups]:
             self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(self._groups.pop(key)))
-        alive = {c.get("id", "") for c in rows}
-        for cid in [i for i in self._rows if i not in alive]:
-            it = self._rows.pop(cid)
-            if it.parent():
-                it.parent().removeChild(it)
         total_down = total_up = 0.0
         for key, conns in groups.items():
             g = self._groups.get(key)
             if g is None:
                 g = self._groups[key] = Item()
                 g.setData(0, Qt.ItemDataRole.UserRole, ("group", key))
+                g.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
                 f = g.font(C_NAME)
                 f.setBold(True)
                 g.setFont(C_NAME, f)
@@ -294,11 +327,11 @@ class ConnectionsDialog(FramelessDialog):
             g.setIcon(C_NAME, self.icon_for(proc_path))
             g.setToolTip(C_NAME, proc_path or tr("sing-box could not tell which program this is (often Windows itself)."))
             g.keys[C_NAME] = title.lower()
-            paths = sorted({path_of(c) for c in conns})
+            paths = sorted({details[c["id"]][2] for c in conns})
             g.setText(C_PATH, ", ".join(names.get(p, p) for p in paths))
             g.setForeground(C_PATH, colors.get(paths[0], QColor(theme.C["text"])) if len(paths) == 1
                             else QColor(theme.C["text_dim"]))
-            whys = sorted({why_of(c, cfg) for c in conns})
+            whys = sorted({details[c["id"]][1] for c in conns})
             g.setText(C_WHY, whys[0] if len(whys) == 1 else tr("{n} reasons", n=len(whys)))
             g.setToolTip(C_WHY, "\n".join(whys))
             down = sum(int(c.get("download", 0)) for c in conns)
@@ -311,13 +344,30 @@ class ConnectionsDialog(FramelessDialog):
             g.setText(C_SPEED, speed_text(s_down, s_up))
             g.keys[C_SPEED] = s_down + s_up
             g.keys[C_PROTO] = ""
-            for c in conns:
-                cid = c.get("id", "")
-                it = self._rows.get(cid)
-                if it is None:
-                    it = self._rows[cid] = Item()
-                    it.setData(0, Qt.ItemDataRole.UserRole, ("conn", cid))
-                    g.addChild(it)
+            if g.isExpanded():
+                self.populate_group(g)
+        self.tree.setSortingEnabled(True)
+        running = self.engine.state["route"]["status"] == "running"
+        self.status.setText(tr("Programs: {p} · connections: {n} · ↓ {down}/s ↑ {up}/s", p=len(groups),
+                               n=len(rows), down=fmt_bytes(int(total_down)), up=fmt_bytes(int(total_up)))
+                            if running else tr("The VPN is not connected: nothing to show."))
+        self.show_buttons()
+
+    def populate_group(self, g: Item) -> None:
+        kind, key = g.data(0, Qt.ItemDataRole.UserRole) or ("", "")
+        if kind != "group":
+            return
+        for c in self._members.get(key, ()):
+            cid = c["id"]
+            it = self._rows.get(cid)
+            if it is None:
+                it = self._rows[cid] = Item()
+                it.setData(0, Qt.ItemDataRole.UserRole, ("conn", cid))
+                g.addChild(it)
+            detail = self._details[cid]
+            if getattr(it, "detail", None) is not detail:
+                it.detail = detail
+                _, why, path, sid = detail
                 meta = c.get("metadata") or {}
                 site = site_of(c)
                 port = meta.get("destinationPort")
@@ -325,23 +375,23 @@ class ConnectionsDialog(FramelessDialog):
                 it.setToolTip(C_NAME, f"→ {meta.get('destinationIP') or site}:{port}")
                 it.keys[C_NAME] = site
                 it.setText(C_PROTO, protocol_of(c))
-                path = path_of(c)
-                it.setText(C_PATH, names.get(path, path))
-                it.setForeground(C_PATH, colors.get(path, QColor(theme.C["text"])))
-                it.setText(C_WHY, why_of(c, cfg))
+                node = self._endpoints.get(sid)
+                label = self._names.get(path, path) + (" · " + node if node else "")
+                it.setText(C_PATH, label)
+                it.setToolTip(C_PATH, label)
+                it.setForeground(C_PATH, self._colors.get(path) or QColor(theme.C["text"]))
+                it.setText(C_WHY, why)
                 it.setToolTip(C_WHY, c.get("rule") or "")
-                d, u = int(c.get("download", 0)), int(c.get("upload", 0))
-                it.setText(C_TRAFFIC, traffic_text(d, u))
-                it.keys[C_TRAFFIC] = d + u
-                sd, su = self._speed.get(cid, (0.0, 0.0))
-                it.setText(C_SPEED, speed_text(sd, su))
-                it.keys[C_SPEED] = sd + su
-        self.tree.setSortingEnabled(True)
-        running = self.engine.state["route"]["status"] == "running"
-        self.status.setText(tr("Programs: {p} · connections: {n} · ↓ {down}/s ↑ {up}/s", p=len(groups),
-                               n=len(self._conns), down=fmt_bytes(int(total_down)), up=fmt_bytes(int(total_up)))
-                            if running else tr("The VPN is not connected: nothing to show."))
-        self.show_buttons()
+            counts = int(c.get("download", 0)), int(c.get("upload", 0))
+            if getattr(it, "counts", None) != counts:
+                it.counts = counts
+                it.keys[C_TRAFFIC] = sum(counts)
+                it.setText(C_TRAFFIC, traffic_text(*counts))
+            speeds = self._speed.get(cid, (0.0, 0.0))
+            if getattr(it, "speeds", None) != speeds:
+                it.speeds = speeds
+                it.keys[C_SPEED] = sum(speeds)
+                it.setText(C_SPEED, speed_text(*speeds))
 
     def selected(self) -> tuple[str, list[dict]]:
         """("group" | "conn" | "", the connections of the selected row)."""
@@ -357,7 +407,50 @@ class ConnectionsDialog(FramelessDialog):
         kind, conns = self.selected()
         self.b_add.setEnabled(bool(conns) and not (kind == "group" and not program_of(conns[0])))
         self.b_close_conn.setEnabled(bool(conns))
+        self.b_route.setEnabled(self.query_for(kind, conns) is not None)
         self.b_close_conn.setText(tr("Close all of the program") if kind == "group" else tr("Close connection"))
+
+    @staticmethod
+    def query_for(kind, conns):
+        if not conns:
+            return None
+        meta = conns[0].get("metadata") or {}
+        program = program_of(conns[0]) if kind == "group" else meta.get("processPath") or ""
+        site = site_of(conns[0]) if kind == "conn" else ""
+        for field in ("program", "site"):
+            value = program if field == "program" else site
+            try:
+                route_preview.Query.parse(**{field: value})
+            except ValueError:
+                if field == "program":
+                    program = ""
+                else:
+                    site = meta.get("destinationIP") or ""
+                    try:
+                        route_preview.Query.parse(site=site)
+                    except ValueError:
+                        site = ""
+        return route_preview.Query.parse(program, site) if program or site else None
+
+    def on_route(self):
+        self.route_query = self.query_for(*self.selected())
+        if self.route_query:
+            self.accept()
+
+    def context_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        self.tree.setCurrentItem(item)
+        menu = QMenu(self)
+        check = menu.addAction(tr("Check route"))
+        check.setEnabled(self.b_route.isEnabled())
+        check.triggered.connect(self.on_route)
+        add = menu.addAction(tr("Add to a profile…"))
+        add.setEnabled(self.b_add.isEnabled())
+        add.triggered.connect(self.on_add)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     # --- actions ---
 
@@ -411,6 +504,15 @@ class ConnectionsDialog(FramelessDialog):
         p = next((x for x in self.engine.cfg["profiles"] if x["id"] == pid), None)
         if not p:
             return
+        draft = dict(p, entries=p["entries"] + [line])
+        hits = conflicts.find(self.engine.cfg, draft)
+        if hits and set(hits).difference(conflicts.find(self.engine.cfg)):
+            from xmeltunnel.ui.dialogs import ProfileDialog
+
+            editor = ProfileDialog(self, self.engine, draft)
+            if editor.exec():
+                self.win.refresh()
+            return
         if self.engine.add_entry(pid, line):
             self.status.setText(tr("Added {line} to «{name}». Open connections keep their way until they reconnect.",
                                    line=line, name=p["name"]))
@@ -429,4 +531,6 @@ class ConnectionsDialog(FramelessDialog):
 
     def done(self, r):  # noqa: D102
         self.timer.stop()
+        if not getattr(self, "_jobs", []):
+            self.deleteLater()
         super().done(r)

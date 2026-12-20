@@ -29,9 +29,13 @@ jobs:
           }
       - name: Build
         run: python build.py
+      - name: Verify release binaries
+        shell: pwsh
+        run: ./tools/verify_release.ps1 -TestInstaller
       - uses: actions/upload-artifact@v4
         with:
           name: XmelTunnel
+          if-no-files-found: error
           path: |
             dist/XmelTunnel.exe
             dist/XmelTunnel.exe.sha256
@@ -41,6 +45,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
+          fail_on_unmatched_files: true
           files: |
             dist/XmelTunnel-Setup.exe
             dist/XmelTunnel-Setup.exe.sha256

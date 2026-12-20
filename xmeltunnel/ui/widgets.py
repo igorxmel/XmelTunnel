@@ -62,6 +62,9 @@ class Pill(QWidget):
         self.setMinimumHeight(20)
 
     def set_state(self, text: str, level: str, flag: str | None = None) -> None:
+        if (text, level, flag) == getattr(self, "_last_state", None) and self._to == QColor(theme.level_color(level)):
+            return
+        self._last_state = (text, level, flag)
         self._text, self._level = text, level
         self._flag = flag_pixmap(flag, 18, 13) if flag and len(flag) == 2 else None
         to = QColor(theme.level_color(level))
@@ -264,6 +267,8 @@ class StatusDot(QWidget):
         self.level = None
 
     def set_level(self, level: str | None, tip: str = "") -> None:
+        if level == self.level and self.toolTip() == tip and self.isHidden() == (level is None):
+            return
         self.level = level
         self.setToolTip(tip)
         self.setVisible(level is not None)
@@ -288,6 +293,8 @@ class TargetChip(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     def set_target(self, target: str, text: str) -> None:
+        if (self.target, self.text) == (target, text):
+            return
         self.target, self.text = target, text
         self.setToolTip(text)
         self.updateGeometry()
@@ -353,6 +360,8 @@ class StatusRing(QAbstractButton):
         self.toggle_requested.emit()
 
     def set_locked(self, locked: bool) -> None:
+        if self.locked == locked:
+            return
         self.locked = locked
         self.setCursor(Qt.CursorShape.BusyCursor if locked else Qt.CursorShape.PointingHandCursor)
 

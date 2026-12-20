@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+#ifndef NumericVersion
+  #define NumericVersion AppVersion
+#endif
 #ifndef AppPublisher
   #define AppPublisher "igorxmel"
 #endif
@@ -21,7 +24,7 @@ AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}/issues
 AppUpdatesURL={#AppURL}/releases
 AppCopyright=Copyright (C) 2026 {#AppPublisher}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumericVersion}
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription=XmelTunnel installer
 VersionInfoProductName=XmelTunnel
@@ -61,7 +64,7 @@ Name: "{autodesktop}\XmelTunnel"; Filename: "{app}\XmelTunnel.exe"; Tasks: deskt
 [Run]
 Filename: "{app}\XmelTunnel.exe"; Description: "{cm:LaunchProgram,XmelTunnel}"; Flags: nowait postinstall skipifsilent
 ; Silent install = an update started by the app itself: start it again (with its window state).
-Filename: "{app}\XmelTunnel.exe"; Parameters: "--restarted {param:XTARGS|}"; Flags: nowait skipifnotsilent
+Filename: "{app}\XmelTunnel.exe"; Parameters: "--restarted {param:XTARGS|}"; Flags: nowait skipifnotsilent; Check: ShouldRestartApp
 
 [UninstallRun]
 ; Undo everything the app changed on this PC: Windows PAC, Claude Code proxy, autostart, settings.
@@ -80,6 +83,12 @@ en.UpdateDone=XmelTunnel is updated
 ru.UpdateDone=XmelTunnel обновлён
 
 [Code]
+function ShouldRestartApp: Boolean;
+begin
+  { CI can verify an installed bundle without launching the VPN. }
+  Result := ExpandConstant('{param:XTNORESTART|0}') <> '1';
+end;
+
 function IsUpgrade: Boolean;
 begin
   Result := RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1C2A7E-3B9D-4C55-9E21-58A4D0C7B3E1}_is1');

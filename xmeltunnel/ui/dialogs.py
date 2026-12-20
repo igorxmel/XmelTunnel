@@ -5,12 +5,12 @@ from __future__ import annotations
 import copy
 import re
 
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QCursor
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
                              QFrame, QPlainTextEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 
-from xmeltunnel import core, i18n, profiles, routing, server_setup
+from xmeltunnel import conflicts, core, i18n, profiles, routing, server_setup, servers
 from xmeltunnel.i18n import tr
 from xmeltunnel.ui.frameless import FramelessDialog, confirm
 
@@ -37,6 +37,7 @@ def run_bg(owner, fn, on_done) -> None:
     th.started.connect(job.run)
     job.done.connect(on_done)
     job.done.connect(th.quit)
+    th.finished.connect(th.deleteLater)
     th.finished.connect(lambda: owner.__dict__.setdefault("_jobs", []).remove((th, job)))
     owner.__dict__.setdefault("_jobs", []).append((th, job))
     th.start()
@@ -407,6 +408,7 @@ class SettingsPanel(QWidget):
         for key, text in (("autostart", "Start with Windows"),
                           ("start_minimized", "Start minimized to the tray"),
                           ("route_on_start", "Connect the VPN at start if it was connected"),
+                          ("network_recovery", "Restore active connections after sleep or network changes"),
                           ("close_to_tray", "The close button hides to the tray (otherwise it quits)"),
                           ("route_no_uac", "Do not ask for admin rights every time the VPN connects"),
                           ("notifications", "Show notifications"),
@@ -544,18 +546,18 @@ class SettingsPanel(QWidget):
         self.saved.emit()
 
 
-def running_programs() -> list[tuple[str, str]]:
+def running_programs(process_rows=None) -> list[tuple[str, str]]:
     """(name.exe, full path) of running programs a user would pick: not Windows' own, one row per name."""
     import os
 
-    import psutil
+    from xmeltunnel.processes import quick_list
 
     windir = (os.environ.get("SystemRoot") or r"C:\Windows").lower()
     seen: dict[str, tuple[str, str]] = {}
-    for p in psutil.process_iter(["name", "exe"]):
-        exe = p.info.get("exe") or ""
-        if exe and not exe.lower().startswith(windir) and p.info["name"].lower() not in seen:
-            seen[p.info["name"].lower()] = (p.info["name"], exe)
+    for _, exe in (process_rows if process_rows is not None else quick_list()):
+        name = os.path.basename(exe)
+        if os.path.isabs(exe) and not exe.lower().startswith(windir) and name.lower() not in seen:
+            seen[name.lower()] = (name, exe)
     return sorted(seen.values(), key=lambda x: x[0].lower())
 
 
@@ -571,6 +573,7 @@ class ProfileDialog(FramelessDialog):
         super().__init__(parent, tr("Profile") if profile else tr("New profile"))
         self.engine = engine
         self.is_new = profile is None
+        self.finished.connect(self.deleteLater)
         self.profile = copy.deepcopy(profile) if profile else profiles.normalize(profiles.preset("custom"))
         self.deleted = False
         self.setMinimumSize(640, 640)
@@ -584,14 +587,17 @@ class ProfileDialog(FramelessDialog):
         r = 0
         if self.is_new:
             grid.addWidget(QLabel(tr("Start from a preset"), objectName="formLabel"), r, 0)
+            group = QHBoxLayout()
+            group.setSpacing(8)
+            self.category = QComboBox()
             self.preset = QComboBox()
-            shown = [(tr(p["name"]) if p["id"] in profiles.TRANSLATED else p["name"], p["id"]) for p in profiles.PRESETS]
-            custom = [x for x in shown if x[1] == "custom"]
-            for title, pid in custom + sorted((x for x in shown if x[1] != "custom"), key=lambda x: x[0].lower()):
-                self.preset.addItem(title, pid)
-            self.preset.setCurrentIndex(self.preset.findData("custom"))
+            for title, _ in profiles.PRESET_GROUPS:
+                self.category.addItem(tr(title))
+            self.category.currentIndexChanged.connect(self.load_category)
             self.preset.currentIndexChanged.connect(self.load_preset)
-            grid.addWidget(self.preset, r, 1)
+            group.addWidget(self.category, 2)
+            group.addWidget(self.preset, 3)
+            grid.addLayout(group, r, 1)
             r += 1
         grid.addWidget(QLabel(tr("Name"), objectName="formLabel"), r, 0)
         self.name = QLineEdit()
@@ -603,6 +609,34 @@ class ProfileDialog(FramelessDialog):
             self.target.addItem(tr(title), key)
         self.target.currentIndexChanged.connect(self.show_hint)
         grid.addWidget(self.target, r, 1)
+        self.node_label = QLabel(tr("VPN server"), objectName="formLabel")
+        self.node = QComboBox()
+        self.node.setEditable(True)
+        self.node.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.node.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.node.setMinimumContentsLength(18)
+        self.node.setMaxVisibleItems(12)
+        self.node.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self.node.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.node.addItem(tr("Use the main VPN selection"), "")
+        cfg = engine.cfg
+        seen = set()
+        for s in cfg.get("servers") or []:
+            sid = s["id"]
+            if sid in seen:
+                continue
+            seen.add(sid)
+            ms = (cfg.get("server_checks", {}).get(sid) or {}).get("ms")
+            label = servers.display_name(s["name"]) + " · " + s["protocol"].upper()
+            if ms is not None:
+                label += f" · {ms} " + tr("ms")
+            self.node.addItem(label + " · " + sid[:6], sid)
+        pin = self.profile.get("vpn_server")
+        if pin and pin not in seen:
+            self.node.addItem(tr("Server missing") + " · " + pin[:6], pin)
+        self.node.setToolTip(tr("Type to search. Select a server from the list to use it only for this profile."))
+        grid.addWidget(self.node_label, r + 1, 0)
+        grid.addWidget(self.node, r + 1, 1)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
 
@@ -614,7 +648,7 @@ class ProfileDialog(FramelessDialog):
         lay.addWidget(hint)
         self.entries = QPlainTextEdit()
         self.entries.setStyleSheet("QPlainTextEdit { font-family: Consolas, monospace; }")
-        self.entries.setMinimumHeight(200)
+        self.entries.setMinimumHeight(135)
         self.entries.textChanged.connect(self.show_hint)
         lay.addWidget(self.entries, 1)
         adds = QHBoxLayout()
@@ -630,10 +664,27 @@ class ProfileDialog(FramelessDialog):
         self.mode_hint = QLabel(objectName="note")
         self.mode_hint.setWordWrap(True)
         lay.addWidget(self.mode_hint)
+        self.overlap_row = QWidget()
+        notice = QHBoxLayout(self.overlap_row)
+        notice.setContentsMargins(0, 0, 0, 0)
+        self.overlap_note = QLabel(objectName="warnNote")
+        self.overlap_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.overlap_note.setWordWrap(True)
+        self.details = QPushButton(tr("Details…"), objectName="small")
+        self.details.clicked.connect(self.show_overlaps)
+        notice.addWidget(self.overlap_note, 1)
+        notice.addWidget(self.details)
+        self.overlap_row.hide()
+        lay.addWidget(self.overlap_row)
+        self.preview_timer = QTimer(self, interval=180, singleShot=True)
+        self.preview_timer.timeout.connect(self.preview)
+        self.name.textChanged.connect(lambda: self.preview_timer.start())
+        self.overlaps = []
 
         lay.addWidget(QLabel(tr("Watched apps"), objectName="formLabel"))
         self.apps = QLabel(objectName="dim")
         self.apps.setWordWrap(True)
+        self.apps.setTextFormat(Qt.TextFormat.PlainText)
         lay.addWidget(self.apps)
         self.err = QLabel(objectName="error")
         self.err.setWordWrap(True)
@@ -653,7 +704,20 @@ class ProfileDialog(FramelessDialog):
         row.addWidget(cancel)
         row.addWidget(ok)
         lay.addLayout(row)
-        self.show_profile()
+        self.node.currentIndexChanged.connect(self.show_hint)
+        if self.is_new:
+            self.load_category(0)
+        else:
+            self.show_profile()
+
+    def load_category(self, index: int) -> None:
+        self.preset.blockSignals(True)
+        self.preset.clear()
+        for pid in profiles.PRESET_GROUPS[index][1]:
+            name = profiles.preset(pid)["name"]
+            self.preset.addItem(tr(name) if pid in profiles.TRANSLATED else name, pid)
+        self.preset.blockSignals(False)
+        self.load_preset()
 
     def load_preset(self) -> None:
         self.profile = profiles.normalize(profiles.preset(self.preset.currentData()))
@@ -668,24 +732,81 @@ class ProfileDialog(FramelessDialog):
     def show_profile(self) -> None:
         self.name.setText(self.profile["name"])
         self.target.setCurrentIndex(max(0, self.target.findData(self.profile["target"])))
+        self.node.setCurrentIndex(max(0, self.node.findData(self.profile.get("vpn_server", ""))))
         self.entries.setPlainText("\n".join(self.profile["entries"]))
-        names = [a["name"] for a in self.profile["apps"]]
-        self.apps.setText(", ".join(names) if names else tr("none — leaks are not checked for this profile"))
         self.show_hint()
+        self.preview()
 
     def show_hint(self) -> None:
         target = self.target.currentData()
-        parsed = routing.parse_list(self.entries.toPlainText().splitlines())
-        if target == "block":
+        lines = self.entries.toPlainText().splitlines()
+        parsed = routing.parse_list(lines)
+        names = [a["name"] for a in profiles.watched_apps(dict(self.profile, entries=lines))]
+        self.apps.setText(", ".join(names[:5]) + (f" +{len(names) - 5}" if len(names) > 5 else "")
+                          if names else tr("Matching programs appear when they connect to these sites."))
+        self.apps.setToolTip(", ".join(names))
+        cfg = self.engine.cfg
+        pin = self.node.currentData()
+        builtin = cfg.get("vpn_source") == "servers"
+        for widget in (self.node_label, self.node):
+            widget.setVisible(target == "vpn")
+        self.node.setEnabled(builtin or bool(self.profile.get("vpn_server")))
+        nodes = {s["id"] for s in cfg["servers"]} if pin and target == "vpn" else set()
+        if target == "vpn" and pin and (not builtin or routing.effective_server(cfg, pin, nodes) not in nodes):
+            text = tr("This server is unavailable. TUN will block this profile until you choose another server.")
+        elif target == "vpn" and not builtin:
+            text = tr("To pick a separate server, use the built-in VPN client.")
+        elif target == "vpn" and pin and nodes.intersection(routing.backup_ids(cfg, pin)):
+            text = tr("If this server fails, the selected backups will be used.")
+        elif target == "vpn" and pin:
+            text = tr("Only this profile uses this choice. Blocking, direct and personal server rules take priority.")
+        elif target == "block":
             text = tr("Refused: the sites do not open, the programs get no internet. Works while the VPN is connected.")
         elif target != "server":
             text = tr("Works while the VPN is connected.")
-        elif parsed["procs"] or parsed["folders"] or parsed["cidrs"] or parsed["lists"]:
+        elif parsed["procs"] or parsed["paths"] or parsed["folders"] or parsed["cidrs"] or parsed["lists"]:
             text = tr("Sites go through your server always; programs, folders, subnets and lists — while the VPN is "
                       "connected.")
         else:
             text = tr("Sites go through your server always, no admin rights needed.")
         self.mode_hint.setText(text)
+        self.err.clear()
+        self.preview_timer.start()
+
+    def draft(self):
+        lines = [line.rstrip() for line in self.entries.toPlainText().splitlines()]
+        p = dict(self.profile, target=self.target.currentData(), entries=lines)
+        p["name"] = self.name.text().strip() or p["name"]
+        p.pop("vpn_server", None)
+        if p["target"] == "vpn" and self.node.currentData():
+            p["vpn_server"] = self.node.currentData()
+        if self.is_new:
+            taken = {x["id"] for x in self.engine.cfg["profiles"]}
+            base, n = p["id"], 2
+            while p["id"] in taken:
+                p["id"], n = f"{base}-{n}", n + 1
+            p["enabled"] = True
+        return p
+
+    def preview(self):
+        from xmeltunnel.ui.overlaps import labels
+
+        self.preview_timer.stop()
+        p = self.draft()
+        self.overlaps = [h for h in conflicts.find(self.engine.cfg, p) if p["id"] in (h.winner, h.other)]
+        self.overlap_row.setVisible(bool(self.overlaps))
+        if self.overlaps:
+            hit = self.overlaps[0]
+            title, route = labels(self.engine.cfg, p)[hit.winner]
+            self.overlap_note.setText(tr("Overlaps: {n} · {entry} → {route} ({name})", n=len(self.overlaps),
+                                         entry=hit.entry, route=route, name=title))
+
+    def show_overlaps(self):
+        from xmeltunnel.ui.overlaps import OverlapsDialog
+
+        self.preview()
+        if self.overlaps:
+            OverlapsDialog(self, self.engine.cfg, self.overlaps, self.draft()).exec()
 
     # --- adding entries ---
 
@@ -728,7 +849,7 @@ class ProfileDialog(FramelessDialog):
 
     def add_running(self) -> None:
         menu = QMenu(self)
-        progs = running_programs()
+        progs = running_programs(self.engine.process_rows)
         if not progs:
             a = QAction(tr("nothing found"), menu)
             a.setEnabled(False)
@@ -750,17 +871,14 @@ class ProfileDialog(FramelessDialog):
             return self.err.setText(tr("Not understood: {items}", items=", ".join(parsed["bad"][:5])))
         if not routing.has_items(lines):
             return self.err.setText(tr("Add at least one site, program, folder or list."))
-        p = self.profile
-        p["name"] = self.name.text().strip() or p["name"]
-        p["target"] = self.target.currentData()
-        p["entries"] = lines
-        if self.is_new:
-            taken = {x["id"] for x in self.engine.cfg["profiles"]}
-            base, n, pid = p["id"], 2, p["id"]
-            while pid in taken:
-                pid, n = f"{base}-{n}", n + 1
-            p["id"] = pid
-            p["enabled"] = True
+        p = self.draft()
+        if p["target"] == "vpn" and self.node.currentText() != self.node.itemText(self.node.currentIndex()):
+            return self.err.setText(tr("Select a VPN server from the list."))
+        # A quick Enter can precede the debounced preview. Show any new conflict before committing.
+        seen = self.overlaps
+        self.preview()
+        if self.overlaps and self.overlaps != seen:
+            return self.err.setText(tr("Review the overlap. Save again to keep both profiles."))
         self.engine.upsert_profile(profiles.normalize(p))
         self.accept()
 

@@ -43,8 +43,306 @@ REMOVE_EN = ("XmelTunnel will undo everything it changed on this PC:\n"
 
 RU = {
     "View list contents…": "Содержимое списков…",
-    "Running · see Connections for route": "Запущено · маршрут в «Подключениях»",
+    "General": "Основные",
+    "Messaging": "Общение",
+    "Video and music": "Видео и музыка",
+    "Games": "Игры",
+    "Privacy": "Приватность",
+    "AI services": "Сервисы ИИ",
+    "Development": "Разработка",
+    "VPN server": "Сервер VPN",
+    "Use the main VPN selection": "Как на главной странице",
+    "Main VPN server unavailable": "Основной сервер VPN недоступен",
+    "Traffic assigned to the main VPN is blocked. Choose a server.":
+        "Трафик основного VPN заблокирован. Выберите сервер.",
+    "Server missing": "Сервер недоступен",
+    "profile off": "профиль выключен",
+    "Select a VPN server from the list.": "Выберите сервер VPN из списка.",
+    "Could not resolve your server address.": "Не удалось определить IP-адрес вашего сервера.",
+    "Type to search. Select a server from the list to use it only for this profile.":
+        "Введите название для поиска. Выбор сервера действует только для этого профиля.",
+    "This server is unavailable. TUN will block this profile until you choose another server.":
+        "Сервер недоступен. При включённом TUN трафик профиля заблокирован. Выберите другой сервер.",
+    "To pick a separate server, use the built-in VPN client.":
+        "Чтобы выбрать отдельный сервер, переключитесь на встроенный VPN-клиент.",
+    "Only this profile uses this choice. Blocking, direct and personal server rules take priority.":
+        "Выбор действует только для этого профиля. У блокировки, прямых правил и вашего сервера приоритет выше.",
+    "Matching programs appear when they connect to these sites.":
+        "Подключившиеся программы появятся в профиле на главной странице.",
+    "No matching connections": "Сейчас нет подключений по этим правилам",
+    "Connect the VPN to see active programs.": "Включите VPN, чтобы увидеть активные программы.",
+    "Check backups": "Проверить резерв",
+    "Checks this selection without saving or switching.":
+        "Проверка выбранных серверов без сохранения и переключения.",
+    "Measuring HTTPS response times…": "Измеряем время ответа по HTTPS…",
+    "The selected network adapter is unavailable.": "Выбранный сетевой адаптер недоступен.",
+    "Connect the VPN once to install sing-box.": "Для установки sing-box один раз подключите VPN.",
+    "Could not start the test. Check the server settings.":
+        "Проверка не запустилась. Проверьте настройки серверов.",
+    "Timed out": "Тайм-аут",
+    "Check failed": "Ошибка проверки",
+    "Backups responding · {n} of {total}. Route unchanged.":
+        "Ответили резервные серверы · {n} из {total}. Маршрут не менялся.",
+    "Personal tunnel stopped": "Личный туннель остановился",
+    "The local SSH or proxy process exited unexpectedly. Check the server settings and the application log.":
+        "Процесс SSH или локального прокси неожиданно завершился. Проверьте настройки сервера и журнал программы.",
+    "Network events": "События сети",
+    "All events": "Все события",
+    "Switches": "Переключения",
+    "Issues": "Сбои",
+    "Network and recovery": "Сеть и восстановление",
+    "Network": "Сеть",
+    "Time": "Время",
+    "Event": "Событие",
+    "Server change": "Серверы",
+    "Removed server": "Удалённый сервер",
+    "Clear history": "Очистить историю",
+    "Clear all network events? This leaves the application log intact.":
+        "Удалить все события сети? Обычный журнал программы сохранится.",
+    "No events in this category": "В этой категории пока нет событий",
+    "No network events yet": "Событий сети пока нет",
+    "Switches, failures and recovery events will appear here.":
+        "Здесь появятся переключения серверов, сбои и события восстановления.",
+    "Showing {n} of {total}": "Показано {n} из {total}",
+    "Last {n} events on this device": "Последние {n} событий на этом устройстве",
+    "Cannot save history. Changes are in memory only.":
+        "Не удалось записать историю. Изменения хранятся только в памяти.",
+    "VPN selection changed": "Изменён выбор VPN",
+    "You changed the primary VPN selection. This records your choice, even if the VPN was off.":
+        "Вы изменили основной сервер или режим автовыбора. Здесь фиксируется ваш выбор, даже если VPN был выключен.",
+    "Switch history and diagnostics": "История переключений и диагностика",
+    "Switched after failures": "Переход после сбоя",
+    "Three HTTPS checks failed in a row. The next responding server now handles new connections. Existing connections keep their original path.":
+        "Три проверки HTTPS подряд завершились ошибкой. Новые соединения направлены через первый ответивший сервер. Открытые соединения сохранили прежний маршрут.",
+    "Preferred server restored": "Возврат после проверки",
+    "The preferred available server passed two checks after a switch. At least a minute has elapsed since that switch.":
+        "Приоритетный из доступных серверов успешно прошёл две проверки. С предыдущего переключения прошла как минимум минута.",
+    "Active server detected": "Обнаружен активный сервер",
+    "The routing engine reported this selection. The reason for the earlier change is unknown.":
+        "При сверке с работающим VPN обнаружен этот маршрут. Причина предыдущего переключения неизвестна.",
+    "Primary missing": "Основной сервер отсутствует",
+    "The primary is missing from the current list. Check the subscription and review the backup rule.":
+        "Основного сервера нет в текущем списке. Проверьте подписку и правило резерва.",
+    "No servers responded": "Нет доступных серверов",
+    "None of the configured options passed the check. Compare the direct path and test the backups. The test site itself may be unavailable.":
+        "Ни один доступный вариант не прошёл проверку. Сравните с прямым маршрутом и проверьте резерв. Возможна недоступность самого проверочного сайта.",
+    "Server responding again": "Сервер снова отвечает",
+    "The current server passed an HTTPS check after the whole group failed.":
+        "После сбоя всей группы текущий сервер успешно прошёл проверку HTTPS.",
+    "Three failed HTTPS checks": "Три ошибки HTTPS подряд",
+    "The test address did not respond successfully three times. Compare routes under Status and paths before changing servers.":
+        "Три проверки контрольного адреса подряд завершились ошибкой. Прежде чем менять сервер, сравните маршруты в разделе «Состояние и пути».",
+    "HTTPS responding again": "HTTPS снова работает",
+    "A successful response arrived on the same path after three or more failures.":
+        "После трёх или более ошибок на том же маршруте получен успешный ответ.",
+    "No network adapter": "Нет сетевого подключения",
+    "Windows has no usable network address or default route. Check Wi-Fi or the network cable.":
+        "Windows не нашла подходящий сетевой адрес или маршрут по умолчанию. Проверьте Wi-Fi или сетевой кабель.",
+    "Network changed": "Сеть изменилась",
+    "The network address or gateway changed. The client waits for a stable connection before checking routes.":
+        "Изменился сетевой адрес или шлюз. Программа ждёт стабильного подключения перед проверкой маршрутов.",
+    "Resume or long pause": "Выход из сна или пауза",
+    "Windows reported a resume or monitoring paused for more than 18 seconds. Old measurements were discarded.":
+        "Windows сообщила о выходе из сна или перерыв между замерами превысил 18 секунд. Прежние замеры сброшены.",
+    "Rechecking routes": "Повторная проверка",
+    "The network has settled. The client is checking the active routes and adapter bindings.":
+        "Сетевые параметры стабилизировались. Программа проверяет активные маршруты и привязку к адаптерам.",
+    "VPN restarted": "VPN перезапущен",
+    "The routing engine restarted after a network change. Check the current ping and exit address.":
+        "После изменения сети программа перезапустила маршрутизацию. Проверьте текущий пинг и адрес выхода.",
+    "VPN adapter missing": "Нет адаптера VPN",
+    "The selected external VPN adapter is missing. Start the external client in TUN mode or review the adapter settings.":
+        "Выбранный внешний адаптер VPN недоступен. Запустите внешний клиент в режиме TUN или проверьте настройки адаптера.",
+    "Routing helper stopped": "Помощник VPN остановился",
+    "The VPN helper is no longer running. Check the log and click Retry on the VPN card.":
+        "Помощник VPN остановился. Проверьте журнал и нажмите «Повторить» на карточке VPN.",
+    "VPN could not start": "Ошибка запуска VPN",
+    "The routing engine did not start. Check the error on the VPN card and the latest log entries.":
+        "Ядро маршрутизации не запустилось. Посмотрите ошибку на карточке VPN и последние записи в журнале.",
+    "Approval required": "Нужны права администратора",
+    "Recovery could not start the routing helper automatically. Click Retry and approve the Windows prompt.":
+        "Автоматически запустить помощник не удалось. Нажмите «Повторить» и подтвердите запрос Windows.",
+    "Reconnecting personal server": "Перезапуск туннеля",
+    "Three checks failed on the personal tunnel after the network changed. The client requested a restart.":
+        "После смены сети личный туннель не прошёл три проверки. Программа запросила переподключение.",
+    "No matching VPN server": "Нет подходящего VPN-сервера",
+    "Review the selected server, country filter and subscription. There are no matching candidates for the main VPN.":
+        "Проверьте выбранный сервер, фильтр страны и подписку. Для основного VPN нет подходящих серверов.",
+    "Backup control unavailable": "Нет связи с ядром VPN",
+    "Three local control requests failed. The state of the remote servers is unknown. Check the VPN log.":
+        "Три запроса к локальному ядру завершились ошибкой. Состояние удалённых серверов неизвестно. Проверьте журнал VPN.",
+    "The request timed out.": "Время ожидания ответа истекло.",
+    "A hostname lookup failed. Check DNS settings.":
+        "Не удалось определить адрес по имени. Проверьте настройки DNS.",
+    "The connection was refused. Check the local proxy and the VPN engine.":
+        "В подключении отказано. Проверьте локальный прокси и ядро VPN.",
+    "The connection was closed unexpectedly.": "Соединение было неожиданно закрыто.",
+    "The TLS handshake failed. Check the system clock and certificates.":
+        "Ошибка TLS. Проверьте системное время и сертификаты.",
+    "Windows reports the network or host is unreachable.":
+        "Windows сообщает, что сеть или узел недоступны.",
+    "The test address returned an HTTP error.": "Проверочный адрес вернул ошибку HTTP.",
+    "The precise cause is unknown.": "Точную причину определить не удалось.",
+    "Backups…": "Резерв…",
+    "Backup VPN servers": "Резервные VPN-серверы",
+    "Switch only to the servers you choose": "Переключаться только на выбранные серверы",
+    "Primary server": "Основной сервер",
+    "Primary · {name}": "Основной · {name}",
+    "First backup": "Первый резерв",
+    "Second backup": "Второй резерв",
+    "No backup": "Без резерва",
+    "After three failed HTTPS checks, new connections use the first responding backup. "
+    "A stable primary is preferred again after at least a minute.":
+        "После трёх неудачных проверок HTTPS подряд новые соединения пойдут через первый доступный резерв. "
+        "Вернёмся на основной сервер не раньше чем через минуту и только после двух успешных проверок.",
+    "Only manual selections and pinned profiles use these backups. Automatic selection keeps "
+    "its own pool. Saving changes to an active route can briefly reconnect the VPN.":
+        "Резерв действует при ручном выборе сервера и в профилях с закреплённым сервером. "
+        "У автовыбора свой набор серверов. Изменение активного правила может ненадолго прервать связь.",
+    "Clear backups": "Убрать резерв",
+    "Used by · {profiles}": "Используют · {profiles}",
+    "Applies when this server is selected manually or assigned to a profile.":
+        "Правило сработает, когда вы выберете этот сервер вручную или закрепите за профилем.",
+    "Backup in use · {name}": "Включён резерв · {name}",
+    "Backup · {name}": "Резерв · {name}",
+    "Back on the primary server · {name}": "Возврат на основной сервер · {name}",
+    "Backup rules · {n}": "Правил резерва · {n}",
+    "Select a VPN server from the list.": "Выберите VPN-сервер из списка.",
+    "Choose different servers. Fill the first backup before the second.":
+        "Выберите разные серверы. Сначала укажите первый резерв.",
+    "The server list changed. Reopen backups and select available servers.":
+        "Список серверов изменился. Откройте резерв заново и выберите доступные серверы.",
+    "Restore active connections after sleep or network changes":
+        "Восстанавливать активные подключения после сна или смены сети",
+    "Click Retry to restart the VPN with admin rights.":
+        "Нажмите «Повторить» и подтвердите запрос прав администратора для запуска VPN.",
+    "VPN on backup": "VPN на резерве",
+    "Backup VPN": "Резерв VPN",
+    "No server responded": "Серверы не отвечают",
+    "The primary and backups failed the check. Retrying…":
+        "Основной сервер и резервы не ответили на проверку. Пробуем снова…",
+    "If this server fails, the selected backups will be used.":
+        "При сбое этого сервера профиль перейдёт на выбранный резерв.",
     "Network monitor": "Мониторинг сети",
+    "My server": "Свой сервер",
+    "{n} active": "Активных · {n}",
+    "List contents": "Состав списка",
+    "Overview layout": "Вид обзора",
+    "Choose the layout. Auto shows both controls when a personal server is configured.":
+        "Выберите вид обзора. В авторежиме обе карточки видны, если настроен свой сервер.",
+    "Layout · Auto": "Вид · Авто",
+    "VPN and network": "VPN и сеть",
+    "Server and VPN": "Сервер и VPN",
+    "Active profiles · {n}    /    Default route · {route}": "Включено профилей · {n}    /    Остальной трафик · {route}",
+    "Online now": "Сейчас в сети",
+    "Monitor →": "Мониторинг →",
+    "All routes · {n} →": "Все маршруты · {n} →",
+    "Waiting for data": "Ожидаем данные",
+    "Connections · {n}": "Подключений · {n}",
+    "Connect the VPN to see active routes and traffic. You can already check the rules below.":
+        "Подключите VPN, чтобы увидеть активные маршруты и трафик. Проверить правила ниже можно уже сейчас.",
+    "No active connections yet. Open a site or an app.": "Активных подключений пока нет. Откройте сайт или программу.",
+    "Active connections and latest ping. Open the monitor for additional probes.":
+        "Число подключений и последний пинг. Для дополнительных замеров откройте мониторинг.",
+    "Check route": "Проверить маршрут",
+    "Verified at {time}": "Проверено · {time}",
+    "Network check failed": "ошибка сети",
+    "Invalid check response": "некорректный ответ",
+    "The personal server route is blocked while disconnected.":
+        "Маршрут через ваш сервер заблокирован, пока сервер отключён.",
+    "Last verified · {ip} · {time}": "Последний IP · {ip} · {time}",
+    "Last verified IP · {ip}": "Последний IP · {ip}",
+    "Status and paths": "Состояние и пути",
+    "player.exe or full path": "player.exe или полный путь",
+    "Website or IP": "Сайт или IP",
+    "By TUN rules": "По правилам TUN",
+    "Live connections": "Сейчас в сети",
+    "Checking rules…": "Проверяем правила…",
+    "Enter a program, a site or both. The check uses local rules without opening the site.":
+        "Укажите программу, сайт или оба значения. Проверка выполняется локально, сайт не откроется.",
+    "Matching connections will appear here.": "Здесь появятся подходящие подключения.",
+    "Could not check the rules. Press Enter to retry.": "Не удалось проверить правила. Нажмите Enter для повтора.",
+    "Enter an .exe name or its full path.": "Введите имя файла .exe или полный путь к нему.",
+    "Enter a domain, web address or IP without credentials.": "Введите домен, ссылку или IP без логина и пароля.",
+    "«{name}» matches {rule}.": "Профиль «{name}» подходит по правилу {rule}.",
+    "No profile matched. The default route applies.": "Совпадений нет. Действует маршрут по умолчанию.",
+    "Local addresses go direct before profile rules.": "Локальные адреса идут напрямую до проверки профилей.",
+    "TUN rejects public IPv6 before checking profiles.": "TUN блокирует публичный IPv6 до проверки профилей.",
+    "This address belongs to your own server.": "Это адрес вашего сервера. Для него действует отдельный маршрут.",
+    "The assigned server is unavailable.": "Выбранный сервер недоступен.",
+    "Your personal server is unavailable in TUN.": "Ваш сервер недоступен в TUN.",
+    "No main VPN route is available.": "Основной маршрут VPN недоступен.",
+    "This is a FakeIP address. Enter the original domain.": "Это адрес FakeIP. Введите исходный домен.",
+    "VPN server · {name}": "Сервер VPN · {name}",
+    "Takes priority over «{name}».": "Приоритет выше, чем у профиля «{name}».",
+    "Apps using PAC may use your personal server instead.":
+        "Программы с поддержкой PAC могут пойти через ваш сервер.",
+    "Incomplete check. Unreadable lists · {lists}": "Проверка неполная. Не удалось прочитать списки · {lists}",
+    "IP rules may also apply. Check the destination IP separately.":
+        "Возможны совпадения по IP. Проверьте адрес назначения отдельно.",
+    "Enter the full path to check folder and path rules.":
+        "Для проверки правил папок и путей укажите полный путь к программе.",
+    "Last seen at {time} · {path}": "Последнее в {time} · {path}",
+    "Active · {n}   →   {path}": "Активных · {n}   →   {path}",
+    "TUN is off. Only a forecast is shown.": "TUN отключён. Показан только прогноз.",
+    "Waiting for fresh connection data.": "Ожидаем свежие данные о подключениях.",
+    "Clear route filter": "Снять фильтр маршрута",
+    "The live route differs. Check when the connection started and which rule matched.":
+        "Маршрут отличается от прогноза. Проверьте правило и время открытия соединения.",
+    "Route": "Маршрут",
+    "Used by": "Назначение",
+    "Active": "Активных",
+    "↓ Receive": "↓ Приём",
+    "↑ Send": "↑ Отдача",
+    "Show connections": "Подключения",
+    "Main VPN": "Основной VPN",
+    "Personal server": "Ваш сервер",
+    "Auto selection": "Автовыбор",
+    "Missing server": "Сервер недоступен",
+    "Outside VPN": "Вне VPN",
+    "Now": "0:00",
+    "Waiting for the first probe": "Ожидаем первый замер задержки",
+    "Your server is disconnected": "Ваш сервер отключён",
+    "Choose an available server in the profile or VPN settings.":
+        "Выберите доступный сервер в профиле или в настройках VPN.",
+    "Direct traffic is not probed. Select a VPN or server row for latency.":
+        "Для прямого трафика пинг не измеряется. Выберите строку VPN или вашего сервера.",
+    "Median {delay}   ·   Unanswered {missed}/{total}": "Медиана {delay}   ·   Без ответа {missed} из {total}",
+    "{name}   ·   Ping, ms   ·   5 min": "{name}   ·   Пинг, мс   ·   5 мин",
+    "Current TUN traffic. Main paths are checked every 5 s. Automatic failover checks "
+    "continue when the monitor is closed.":
+        "Скорость по текущему трафику TUN. Основные маршруты проверяются каждые 5 с. "
+        "Проверки для перехода на резерв продолжаются и после закрытия монитора.",
+    "Details…": "Подробнее…",
+    "Overlaps · {n}": "Пересечения · {n}",
+    "Another profile takes priority for {entry}. See Overlaps.":
+        "Для «{entry}» приоритет у другого профиля. Откройте «Пересечения».",
+    "Show which rules take priority": "Показать, какие правила сработают первыми",
+    "Overlaps: {n} · {entry} → {route} ({name})": "Пересечений {n} · {entry} → {route} ({name})",
+    "Overlapping rules": "Пересечения правил",
+    "Only the first matching route applies. You can keep a deliberate exception.":
+        "Сработает первое подходящее правило. Если вы создали исключение намеренно, его можно оставить.",
+    "Showing the first 300 of {n} overlaps": "Показаны первые 300 пересечений из {n}",
+    "Overlapping entry": "Совпадение",
+    "Takes priority": "Сработает",
+    "Overridden here": "Не сработает здесь",
+    "«{a}» matches {x} before «{b}» matches {y}.":
+        "Правило «{x}» профиля «{a}» сработает раньше правила «{y}» профиля «{b}».",
+    "Block → direct → personal server → pinned VPN → main VPN. Earlier pins win.":
+        "Блокировка → напрямую → ваш сервер → VPN профиля → основной VPN. "
+        "Среди профилей с выбранным сервером приоритет у первого в списке.",
+    "Checks explicit TUN entries and repeated list names. List contents and PAC are separate.":
+        "Проверяются явные правила TUN и одинаковые названия списков. Содержимое списков и PAC не сравниваются.",
+    "Edit «{name}»": "Изменить «{name}»",
+    "Edit profile…": "Изменить профиль…",
+    "Add VPN servers to start monitoring.": "Добавьте серверы VPN для мониторинга.",
+    "Connect the VPN to start monitoring.": "Подключите VPN, чтобы увидеть задержку и активные подключения.",
+    "VPN connections across all servers": "VPN-подключения всех серверов",
+    "Connections for {name}": "Подключения через «{name}»",
+    "VPN is not connected": "VPN не подключён",
+    "Back to editing": "К редактированию",
+    "Review the overlap. Save again to keep both profiles.":
+        "Проверьте пересечение. Чтобы оставить оба правила, ещё раз нажмите «Сохранить».",
     "Hide details": "Скрыть подробности",
     "Show details": "Показать подробности",
     "Domains": "Домены",
@@ -180,7 +478,7 @@ RU = {
     "New profile": "Новый профиль",
     "Name": "Название",
     "Domains (one per line, subdomains included)": "Домены (по одному в строке, поддомены включаются)",
-    "Start from a preset": "Начать с заготовки",
+    "Start from a preset": "Шаблон",
     "Empty": "Пустой",
     "Not domains: {items}": "Не похоже на домены: {items}",
     "Add at least one domain.": "Добавьте хотя бы один домен.",
@@ -689,7 +987,7 @@ RU = {
         "Throne или другой VPN-клиент.",
     "Traffic through this server while XmelTunnel's VPN used it: ↓ received, ↑ sent.":
         "Трафик через этот сервер, пока его использовал VPN XmelTunnel: ↓ получено, ↑ отправлено.",
-    "Median of 3 real requests through the server. Click to sort.":
+    "Latency measured by sing-box. Click to sort.":
         "Задержка по встроенной проверке sing-box — как в Throne и других клиентах на sing-box. Нажмите, чтобы отсортировать.",
     "Click to connect": "Нажмите, чтобы подключить",
     "Click to disconnect": "Нажмите, чтобы отключить",
